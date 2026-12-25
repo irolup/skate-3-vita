@@ -5,7 +5,7 @@
 Each thumbnail is one DXT5 128 x 128 level. Its blocks are kept as retail stores them, only made readable for the Vita:
 untiled from the Xbox 360 GPU layout when the texture is tiled and every 16-bit word swapped (the console's byte
 order). Nothing is decoded or compressed again. The output is `<assets>/private/customisation/thumbnails/` with one
-`<name>.dxt5` per picture (name: the path under `data/` without `.rx2`, `fe/cas/male/hat/...`) and `thumbnails.json`
+`<name>.dxt5` per picture (the DLC packages' too with `--dlc`) (name: the path under `data/` without `.rx2`, `fe/cas/male/hat/...`) and `thumbnails.json`
 (name, width, height). The tattoos' and logos' pictures (`logos/`, the Tattoo and Graphics pages' thumbnails) come
 with them.
 
@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+from player_inputs import dlc_bigs, dlc_folder  # noqa: E402
 
 PREFIX = 'data/fe/cas/'
 # The part folders Slappy's reads (825FF7D0 with 82604958: a gender folder, or the board parts, and `general`).
@@ -32,19 +33,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--game', type=Path, required=True, help='the extracted disc')
     parser.add_argument('--assets', type=Path, required=True, help='the prepared install\'s assets folder')
+    parser.add_argument('--dlc', type=Path, help='the folder with the DLC packages (default: `dlc` next to the disc): their `data/fe/cas/**` pictures are exported too')
     parser.add_argument('--reference', type=Path,
                         default=Path(__file__).resolve().parent.parent.parent / 'skate-3-rust-engine',
                         help='the skate-3-rust-engine checkout (default: next to this repo)')
+    parser.add_argument('--work', type=Path, default=Path(__file__).resolve().parent.parent.parent / 'game_data' / 'cas-dlc-work')
     args = parser.parse_args()
     sys.path.insert(0, str(args.reference.resolve()))
     from tools.owned_game.big import BigArchive  # noqa: E402  (the reference's archive reader)
     from tools.vendor.utt import rx2_parser as rx2  # noqa: E402  (the reference's RX2 parser)
 
-    archive = BigArchive(args.game.resolve() / 'data/big/fedynamic.big')
+    archives = [BigArchive(args.game.resolve() / 'data/big/fedynamic.big')]
+    for big in dlc_bigs(args.reference.resolve(), dlc_folder(args.game, args.dlc), args.work.resolve()):
+        archives.append(BigArchive(big))
     out = args.assets.resolve() / OUT
     out.mkdir(parents=True, exist_ok=True)
     index, skipped = [], []
-    for entry in archive.entries:
+    for archive, entry in ((a, e) for a in archives for e in a.entries):
         path = entry.path.lower()
         if not path.startswith(PREFIX) or not path[len(PREFIX):].startswith(FOLDERS) or not path.endswith('.rx2'):
             continue

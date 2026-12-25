@@ -30,6 +30,8 @@ pub struct Mailbox {
     pub map: Option<(String, u64)>,
     /// The teleport effect amount (the Go To Marker hold, 0..=1), when there is one.
     pub teleport: Option<f32>,
+    /// The highlight reel's white or the challenge's screen fade, 0..=1 ([`set_bloom`]).
+    pub bloom: f32,
     /// The awake props' audio entries the simulation published and the host has not taken yet.
     pub props: Vec<skate_sim::PropAudioSample>,
     /// Ticks left of the relocation's full amount (retail sends 1.0 for the relocation tick and two more).
@@ -37,7 +39,7 @@ pub struct Mailbox {
 }
 
 pub static MAILBOX: Mutex<Mailbox> =
-    Mutex::new(Mailbox { riding: None, steps: 0, listener: None, cuts: 0, silenced: true, frontend: Vec::new(), map: None, teleport: None, props: Vec::new(), teleport_hold: 0 });
+    Mutex::new(Mailbox { riding: None, steps: 0, listener: None, cuts: 0, silenced: true, frontend: Vec::new(), map: None, teleport: None, bloom: 0.0, props: Vec::new(), teleport_hold: 0 });
 
 /// Set once the host has the front-end sounds: the synth's marker cues stay silent then.
 static FRONTEND_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -156,6 +158,11 @@ pub fn publish(session: &mut skate_sim::live::Session) -> skate_sim::AudioRiding
     riding
 }
 
+/// The main thread's transition level this frame (`fade_to_white`).
+pub fn set_bloom(level: f32) {
+    MAILBOX.lock().unwrap().bloom = level;
+}
+
 /// Replay playback (the main thread feeds the host while the simulation is held).
 static REPLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -175,6 +182,11 @@ pub fn publish_replay(riding: skate_sim::AudioRiding, steps: u32, camera: skate_
     m.listener = Some(Listener { position: camera.translation, forward: (camera.rotation * glam::Vec3::NEG_Z).normalize_or_zero() });
     m.cuts = cuts;
     m.silenced = silenced;
+}
+
+/// The skater's audio state as last published (the music's zones read the speed and whether the board is ridden).
+pub fn riding() -> Option<(f32, bool)> {
+    MAILBOX.lock().unwrap().riding.as_ref().map(|r| (r.speed, r.audio.bail || r.audio.on_foot))
 }
 
 /// Called by the simulation thread when it stops stepping (pause, menus, reload).
@@ -205,6 +217,13 @@ fn unused(name: &str) -> bool {
         || (name.contains("/grains/") && name.rsplit('/').nth(1).is_some_and(|dir| dir != "grains"))
 }
 
+/// The stream prefetch thread's cores and priority (the ambience beds and the soundtrack).
+pub fn stream_thread_init() {
+    crate::alloc::tag_thread("raudio");
+    let _ = vita_platform::vita::allow_current_thread_on(&[0, 2]);
+    vita_platform::vita::set_current_thread_priority(100);
+}
+
 /// Mounts `sound.pak` (one buffer for what stays resident), loads the library and the host,
 /// hands the renderer to the audio thread and runs the host pass on this thread (core 0, low
 /// priority) every 1/60 s. Returns only on a load error.
@@ -216,11 +235,12 @@ pub fn load_and_run() -> Result<(), String> {
     // The stream thread reads 36 KiB a second per bed channel: tiny, but a missed deadline is
     // silence in the bed, so it runs above the game's threads (which starved it at 170: 5,700
     // underruns in one busy stretch). The bank worker's reads are 1 MB bursts and stay low.
-    skate_audio::stream::set_thread_init(|| {
-        let _ = vita_platform::vita::allow_current_thread_on(&[0, 2]);
-        vita_platform::vita::set_current_thread_priority(100);
-    });
+    skate_audio::stream::set_thread_init(stream_thread_init);
+    // No early bank reads once the heap holds this much (the caches have shrunk to their floors by then): the budget's limit
+    // is 262 MB held and a 1 MB read failed at 285 MB.
+    game_audio::set_bank_worker_room(|| crate::alloc::large_blocks().0 + crate::alloc::small_blocks() < 276_000_000);
     game_audio::set_bank_worker_init(|| {
+        crate::alloc::tag_thread("raudio");
         let _ = vita_platform::vita::allow_current_thread_on(&[0]);
         vita_platform::vita::set_current_thread_priority(170);
     });
@@ -261,11 +281,11 @@ pub fn load_and_run() -> Result<(), String> {
         }
         let real_dt = last.elapsed().as_secs_f32();
         last = Instant::now();
-        let (riding, steps, listener, cuts, silenced, frontend, teleport, map) = {
+        let (riding, steps, listener, cuts, silenced, frontend, teleport, bloom, map) = {
             let mut m = MAILBOX.lock().unwrap();
             // The props' entries replace the scratch's (the frame swaps them back out).
             std::mem::swap(&mut props, &mut m.props);
-            (m.riding, std::mem::take(&mut m.steps), m.listener, m.cuts, m.silenced, std::mem::take(&mut m.frontend), m.teleport, m.map.clone())
+            (m.riding, std::mem::take(&mut m.steps), m.listener, m.cuts, m.silenced, std::mem::take(&mut m.frontend), m.teleport, m.bloom, m.map.clone())
         };
         let Some(riding) = riding else { continue };
         let t = Instant::now();
@@ -281,6 +301,7 @@ pub fn load_and_run() -> Result<(), String> {
             frontend: &frontend,
             props: &mut props,
             teleport,
+            bloom,
             map: map.as_ref().map(|(n, g)| (n.as_str(), *g)),
         });
         let us = t.elapsed().as_micros() as u32;
@@ -347,6 +368,7 @@ impl Player {
     /// The renderer, once the loader thread has finished.
     pub fn take_ready() -> Option<Self> {
         let renderer = READY.lock().unwrap().take()?;
+        println!("AUDIO mix kernels: vector {}, same as the plain loops {}", skate_audio::dsp::mix::MIX_VECTOR, skate_audio::dsp::mix::check());
         Some(Self { renderer, mix: Vec::new(), cost: Cost::default() })
     }
 

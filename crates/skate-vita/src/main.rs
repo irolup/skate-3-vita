@@ -4,12 +4,35 @@ mod app;
 mod autoplay;
 #[cfg(all(target_os = "vita", feature = "soak"))]
 mod soak;
+#[cfg(feature = "dev-start")]
+mod dev_start;
 #[cfg(all(target_os = "vita", feature = "stream-bench"))]
 mod stream_bench;
 #[cfg(target_os = "vita")]
 mod lab;
 #[cfg(target_os = "vita")]
 mod packs;
+#[cfg(target_os = "vita")]
+mod boot_flow;
+#[cfg(target_os = "vita")]
+mod boot_movie;
+#[cfg(target_os = "vita")]
+mod camera_preview;
+#[cfg(target_os = "vita")]
+mod career;
+mod career_shows;
+#[cfg(target_os = "vita")]
+mod challenge_flow;
+#[cfg(target_os = "vita")]
+mod speech_play;
+#[cfg(any(target_os = "vita", test))]
+mod commentary;
+#[cfg(test)]
+mod score_rows;
+#[cfg(target_os = "vita")]
+mod challenge_hud;
+#[cfg(target_os = "vita")]
+mod challenge_host;
 mod dropper;
 #[cfg(target_os = "vita")]
 mod parks;
@@ -30,6 +53,7 @@ mod button_icons;
 mod replay_camera;
 mod session_replay;
 mod world_replay;
+mod free_play;
 mod teleporters;
 mod teleporter_icons;
 #[cfg(target_os = "vita")]
@@ -37,16 +61,30 @@ mod called_trails;
 #[cfg(target_os = "vita")]
 mod colour_grade;
 mod settings;
-mod career;
+mod career_stats_file;
 mod progression;
 mod skaters;
 mod cac_preview;
 mod cas_look;
 mod vita_menus;
+#[cfg(target_os = "vita")]
+mod nis_host;
+mod photo_nis;
+mod npc_camera;
+mod nis_scene;
+#[cfg(target_os = "vita")]
+mod soundtrack;
 mod trick_demo;
 mod skin;
 #[cfg(feature = "stage-profile")]
 mod span_profile;
+
+/// The stack of the one-off loader threads (HUD, menus, challenge screens). The Vita's thread stacks come from the
+/// little memory left after the renderer takes its share (10 MiB): at 4 MiB each, two loaders and the lasting threads did
+/// not fit and the game crashed at boot. Measured on the device (29 Nov 2026): the menu loader used 116 KiB, the others
+/// about 10 KiB.
+#[cfg(target_os = "vita")]
+pub const LOADER_STACK: usize = 512 * 1024;
 
 /// Small blocks are cached per thread: no lock on the hot path (see `alloc.rs`).
 #[cfg(target_os = "vita")]

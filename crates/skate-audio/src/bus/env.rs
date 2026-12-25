@@ -14,7 +14,7 @@
 //! scale from the Reverb owner in [`EnvNetwork::scale_frame`]; the FlangeSub returns in
 //! [`super::flange`].
 //!
-//! Not modelled (UNCERTAIN in the spec): the non-voice contributors other than the owner one-shot
+//! Not modeled (UNCERTAIN in the spec): the non-voice contributors other than the owner one-shot
 //! buses and the Collision SubMix, the module timer delay before a new reverb configuration is
 //! heard (applied at the next block here).
 use crate::BLOCK;
@@ -74,16 +74,16 @@ impl Level {
         let (from, to) = (self.current, self.target);
         if from == to {
             if to != 0.0 {
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d += to * s;
-                }
+                skate_audio_fma::mix::mix(dst, src, to);
             }
         } else {
             let step = (to - from) * RAMP_STEP;
             let flat = from + 64.0 * step;
-            for (k, (d, &s)) in dst.iter_mut().zip(src).enumerate() {
-                *d += if k < 64 { from + k as f32 * step } else { flat } * s;
+            let n = dst.len().min(src.len()).min(64);
+            for (k, (d, &s)) in dst.iter_mut().zip(src).take(n).enumerate() {
+                *d += (from + k as f32 * step) * s;
             }
+            skate_audio_fma::mix::mix(&mut dst[n..], src.get(n..).unwrap_or(&[]), flat);
         }
         self.current = to;
     }
@@ -93,7 +93,7 @@ impl Level {
     }
 }
 
-/// One LFO record (`sub_82490B60`): out = centre + depth · amount · sin(2π · phase / period).
+/// One LFO record (`sub_82490B60`): out = center + depth · amount · sin(2π · phase / period).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lfo {
     pub period: f32,
@@ -156,9 +156,7 @@ impl Out {
         let mut six = [[0.0f32; BLOCK]; 6];
         self.pan.process(&[&x[..]], &mut six);
         for (m, s) in master.iter_mut().zip(six.iter()) {
-            for (a, b) in m.iter_mut().zip(s.iter()) {
-                *a += b;
-            }
+            skate_audio_fma::mix::add(m, s);
         }
     }
 }

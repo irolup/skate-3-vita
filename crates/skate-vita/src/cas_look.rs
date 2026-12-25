@@ -34,6 +34,19 @@ const FALLBACK_FEMALE: &str = "cas/recipes/SavedRecipeFallbackFemale.bin";
 type Read<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, String>;
 
 /// Retail's fallback character.
+/// The stock skater of a fresh profile (the customisation pack's default male record): F4's New Career wears it again.
+#[cfg(target_os = "vita")]
+pub fn default_record() -> Result<SkaterRecord, String> {
+    fallback(&read, Gender::Male)
+}
+
+/// A teammate preset's record: the disc's saved character `SavedRecipe<id>` (retail 8257DC48 copies it into the slot).
+#[cfg(target_os = "vita")]
+pub fn preset_record(id: u32) -> Result<SkaterRecord, String> {
+    let name = format!("cas/recipes/SavedRecipe{id}.bin");
+    SkaterRecord::from_retail(&read(&name)?).map_err(|e| format!("{name}: {e}"))
+}
+
 fn fallback(read: Read, gender: Gender) -> Result<SkaterRecord, String> {
     let name = if gender == Gender::Female { FALLBACK_FEMALE } else { FALLBACK_MALE };
     SkaterRecord::from_retail(&read(name)?).map_err(|e| format!("{name}: {e}"))
@@ -330,6 +343,7 @@ pub fn vault(read: Read) -> Result<Vault, String> {
             .collect(),
         postures: list(&v["postures"]).iter().map(|p| (p["key"].as_str().unwrap_or("").to_owned(), p["anim"].as_str().unwrap_or("").to_owned())).collect(),
         hidden_clothing: list(&v["hidden_unlocks"]["clothing"]).iter().filter_map(|n| n.as_str().map(str::to_owned)).collect(),
+        dlc_unlocks: list(&v["dlc_unlocks"]).iter().filter_map(|n| n.as_str().map(str::to_owned)).collect(),
         hidden_sponsors: list(&v["hidden_unlocks"]["sponsors"]).iter().filter_map(|n| n.as_str().map(str::to_owned)).collect(),
         tattoo_categories: list(&v["tattoo_categories"])
             .iter()

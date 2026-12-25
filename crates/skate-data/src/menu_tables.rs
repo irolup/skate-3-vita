@@ -167,6 +167,25 @@ pub struct MenuTables {
     /// The career stats rows in index order (65 in TU3). Empty in tables extracted before they were added.
     #[serde(default)]
     pub career_stats: Vec<StatRow>,
+    /// The eSk8Characters speaker names in id order (104; TU3 0x82232694, the Speech presentation handler's map,
+    /// research b874 / doc 42 "Presentation speech"): `SkateCoach` = 31. Empty in tables extracted before they were
+    /// added.
+    #[serde(default)]
+    pub speakers: Vec<String>,
+    /// The soundtrack's track names in IPOD enum order (track k = entry k - 1; table 0x8302E048 after
+    /// `IPOD_INVALID`, research b1015): the localized `IPOD_<NAME>_ARTIST` / `_TITLE` / `_ALBUM` keys.
+    #[serde(default)]
+    pub ipod_tracks: Vec<String>,
+    /// The playlist song id of each soundtrack track, same order (the IPOD id table after the names, 0x8302E108;
+    /// research music-zones-dj §7): an `aud_playlists` IPodSongInfo id -> track k = position + 1.
+    #[serde(default)]
+    pub ipod_ids: Vec<u32>,
+    /// The DJ world music pieces (names after `DJ_INTERACTIVE_INVALID`, e.g. `Del_Beastin_Main`; 0x8302E1C8) and their playlist ids (0x8302E230): a
+    /// DJSongInfo id -> the world.mpf `dj` value = position + 1.
+    #[serde(default)]
+    pub dj_pieces: Vec<String>,
+    #[serde(default)]
+    pub dj_ids: Vec<u32>,
     /// Table addresses in this build (diagnostics only).
     pub addresses: std::collections::BTreeMap<String, String>,
 }
@@ -242,7 +261,7 @@ impl MenuTables {
                 })
                 .collect(),
             // The Challenge Map tree comes from the vault collections, not these tables (added by the game's loader).
-            map_nodes: Vec::new(), map_pictures: Default::default(), map_markers: Default::default(), map_debug: Default::default(),
+            map_nodes: Vec::new(), map_pictures: Default::default(), map_markers: Default::default(), map_debug: Default::default(), map_locks: Default::default(),
         }
     }
 }

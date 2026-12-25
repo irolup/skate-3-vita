@@ -1,6 +1,15 @@
 //! The skater's stock graph -> tree -> pose -> physics-packet owner.
 //! Physical observations come from the preceding completed simulation output.
 mod state;
+/// The pros with their own animation style (TU3 GetCACSettings 82590BE0..82590DBC), as profile styles 4 and up.
+pub(crate) const PRO_STYLES: [(&str, &str); 6] = [
+    ("danny_way", "DannyWay"),
+    ("mike_carroll", "MikeCarroll"),
+    ("pj_ladd", "PJLadd"),
+    ("jason_dill", "JasonDill"),
+    ("jerry_hsu", "JerryHsu"),
+    ("rob_dyrdek", "RobDyrdek"),
+];
 use crate::{
     animation_pose::PoseEvaluator,
     graph_host::{
@@ -118,7 +127,13 @@ impl SkaterAnimation {
             self.state.flags ^= 0xC000_0000;
         }
         // GetCACSettings82590D20..D84: 0=null,1=Loose,2=Gonzo,3=Aggressive.
-        let name: &[u8] = match style { 1 => b"Loose", 2 => b"Gonzo", 3 => b"Aggressive", _ => b"" };
+        let name: &[u8] = match style {
+            1 => b"Loose",
+            2 => b"Gonzo",
+            3 => b"Aggressive",
+            // skate_vita: a pro played in Free Play (82590BE0..82590DBC), numbered by `PRO_STYLES`.
+            n => usize::try_from(n).ok().and_then(|n| PRO_STYLES.get(n.checked_sub(4)?)).map_or(b"", |(_, s)| s.as_bytes()),
+        };
         self.motion.playback_context.pro_skater = encode(name);
     }
     pub fn stance(&self) -> (bool, bool) {

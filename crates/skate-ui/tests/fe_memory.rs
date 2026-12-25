@@ -253,3 +253,167 @@ fn pause_stage_draw_hash() {
     log.hash(&mut hasher);
     eprintln!("FE_HASH {:016x} ({} log lines: {:?})", hasher.finish(), log.len(), log.iter().filter(|l| !l.starts_with("key")).collect::<Vec<_>>());
 }
+
+/// Phase 5 C6: the heap of each challenge screen's movie (the end dialogs, the poster, the reward screens) added to
+/// the pause roots, alone and together: decides whether they stay resident or load on demand.
+#[test]
+#[ignore = "diagnostic; requires the exported set (SKATE3_MENU_MOVIES=<set>)"]
+fn challenge_screens_live_bytes() {
+    use skate_ui::fe::menu_stage::PAUSE_ROOTS;
+    use skate_ui::fe::retail_menu_movies::RetailMenuMovies;
+    let root = std::path::PathBuf::from(std::env::var_os("SKATE3_MENU_MOVIES").unwrap());
+    let read = |path: &str| std::fs::read(root.join(path)).map_err(|e| e.to_string());
+    let screens = ["source/screens/hudcomponents/endchallengeoptions", "source/screens/hudcomponents/endchallenge_small",
+        "source/screens/hudcomponents/challengefailed_small", "source/screens/challenge/challenge_signup",
+        "source/screens/unlock/unlockoverlay", "source/screens/unlock/unlock_milestone", "source/screens/unlock/unlock_teammate"];
+    let base = measure("pause roots", || RetailMenuMovies::read_lean(&read, Some(&PAUSE_ROOTS)).unwrap());
+    let base_live = LIVE.load(Ordering::Relaxed);
+    eprintln!("  {} movies, {} named images", base.movies.len(), base.retail_images().count());
+    drop(base);
+    for screen in screens {
+        let json_kib = std::fs::metadata(root.join(format!("movies/{screen}.json"))).map(|m| m.len() / 1024).unwrap_or(0);
+        let mut roots: Vec<&str> = PAUSE_ROOTS.to_vec();
+        roots.push(screen);
+        let before = LIVE.load(Ordering::Relaxed);
+        let set = RetailMenuMovies::read_lean(&read, Some(&roots)).unwrap();
+        let after = LIVE.load(Ordering::Relaxed);
+        let alone = RetailMenuMovies::read_lean(&read, Some(&PAUSE_ROOTS)).unwrap();
+        let without = LIVE.load(Ordering::Relaxed) - after;
+        let extra = (after - before) - without;
+        eprintln!("FE_MEMORY {screen}: {json_kib} KiB JSON, +{} KiB heap, {} more movies", extra / 1024, set.movies.len() - alone.movies.len());
+        drop((set, alone));
+    }
+    let mut roots: Vec<&str> = PAUSE_ROOTS.to_vec();
+    roots.extend(screens);
+    let before = LIVE.load(Ordering::Relaxed);
+    let set = RetailMenuMovies::read_lean(&read, Some(&roots)).unwrap();
+    let all = LIVE.load(Ordering::Relaxed) - before;
+    let pause = RetailMenuMovies::read_lean(&read, Some(&PAUSE_ROOTS)).unwrap();
+    let pause_live = LIVE.load(Ordering::Relaxed) - before - all;
+    eprintln!("FE_MEMORY all seven together: +{} KiB heap over the pause roots ({} movies)", (all - pause_live) / 1024, set.movies.len());
+    let _ = base_live;
+    drop((set, pause));
+}
+
+/// Phase 5 C6 leak test: 50 times the challenge screens load, the poster, the end dialog and the reward summary open
+/// and close, and the screens unload once their outros are done; the live heap after the 50th equals the heap after
+/// the 5th (the first cycles grow caches), and the movie set returns to the pause roots'.
+#[test]
+#[ignore = "diagnostic; requires the exported set (SKATE3_MENU_MOVIES=<set>, SKATE3_MAIN_CHECKOUT=<install>)"]
+fn challenge_screens_leak_nothing() {
+    use skate_ui::fe::menu_stage::{MenuStage, APT_NEXT, PAUSE_ROOTS};
+    use skate_ui::fe::retail_menu_movies::RetailMenuMovies;
+    let root = std::path::PathBuf::from(std::env::var_os("SKATE3_MENU_MOVIES").unwrap());
+    let assets = std::path::PathBuf::from(std::env::var_os("SKATE3_MAIN_CHECKOUT").unwrap()).join("assets");
+    let read_set = |path: &str| std::fs::read(root.join(path)).map_err(|e| e.to_string());
+    let read = |path: &str| std::fs::read(assets.join(path)).map_err(|e| e.to_string());
+    let movies = RetailMenuMovies::read_lean(&read_set, Some(&PAUSE_ROOTS)).unwrap();
+    let mut stage = MenuStage::boot(movies, &read).unwrap();
+    let base_movies = stage.movies().movies.len();
+    let frames = |stage: &mut MenuStage, keys: Vec<(u32, usize)>, n: usize| {
+        let frame = stage.update_keys(keys, 1.0 / 60.0);
+        assert!(!stage.failed, "{:?}", frame.log);
+        for _ in 1..n {
+            let frame = stage.update_keys(Vec::new(), 1.0 / 60.0);
+            assert!(!stage.failed, "{:?}", frame.log);
+        }
+    };
+    let cycle = |stage: &mut MenuStage| {
+        stage.load_challenge_screens(&read_set).unwrap();
+        let view = skate_core::challenges::poster::PosterView { challenge_id: "x".into(), can_sign_up: true, ..Default::default() };
+        stage.poster().poster = Some(skate_core::challenges::poster::Poster::new(view));
+        frames(stage, Vec::new(), 40);
+        stage.draw();
+        frames(stage, vec![(APT_NEXT, 0)], 5);
+        stage.end_dialog().dialog.passed = true;
+        stage.end_dialog().open = true;
+        frames(stage, Vec::new(), 40);
+        stage.draw();
+        frames(stage, vec![(APT_NEXT, 0)], 5);
+        stage.rewards().view.next_milestone = 15_000.0;
+        stage.rewards().open = Some((skate_core::career::presentation::Screen::Summary, 0));
+        frames(stage, Vec::new(), 40);
+        stage.draw();
+        stage.rewards().open = None;
+        for _ in 0..300 {
+            if !stage.challenge_screens_active() {
+                break;
+            }
+            frames(stage, Vec::new(), 1);
+        }
+        assert!(!stage.unload_challenge_screens().is_empty(), "{}", stage.object_summary());
+    };
+    let mut heap_at = Vec::new();
+    for i in 1..=50 {
+        cycle(&mut stage);
+        if i == 5 || i == 50 {
+            heap_at.push(LIVE.load(Ordering::Relaxed));
+        }
+    }
+    assert_eq!(stage.movies().movies.len(), base_movies, "the movie set is back to the pause roots'");
+    eprintln!("FE_MEMORY challenge screens: live after cycle 5 {} KiB, after cycle 50 {} KiB; {}", heap_at[0] / 1024,
+        heap_at[1] / 1024, stage.object_summary().split(" levels").next().unwrap_or(""));
+    assert!(heap_at[1] - heap_at[0] < 256 * 1024, "the heap grew by {} KiB over 45 cycles", (heap_at[1] - heap_at[0]) / 1024);
+}
+
+#[test]
+#[ignore = "diagnostic; requires the exported set (SKATE3_MENU_MOVIES=<set>, SKATE3_MAIN_CHECKOUT=<install>)"]
+fn challenge_screens_leak_bisect() {
+    use skate_ui::fe::menu_stage::{MenuStage, APT_NEXT, PAUSE_ROOTS};
+    use skate_ui::fe::retail_menu_movies::RetailMenuMovies;
+    let root = std::path::PathBuf::from(std::env::var_os("SKATE3_MENU_MOVIES").unwrap());
+    let assets = std::path::PathBuf::from(std::env::var_os("SKATE3_MAIN_CHECKOUT").unwrap()).join("assets");
+    let read_set = |path: &str| std::fs::read(root.join(path)).map_err(|e| e.to_string());
+    let read = |path: &str| std::fs::read(assets.join(path)).map_err(|e| e.to_string());
+    let movies = RetailMenuMovies::read_lean(&read_set, Some(&PAUSE_ROOTS)).unwrap();
+    let mut stage = MenuStage::boot(movies, &read).unwrap();
+    let frames = |stage: &mut MenuStage, n: usize| {
+        for _ in 0..n {
+            let frame = stage.update_keys(Vec::new(), 1.0 / 60.0);
+            assert!(!stage.failed, "{:?}", frame.log);
+        }
+    };
+    let settle = |stage: &mut MenuStage| {
+        for _ in 0..300 {
+            if !stage.challenge_screens_active() {
+                break;
+            }
+            frames(stage, 1);
+        }
+        assert!(!stage.unload_challenge_screens().is_empty(), "{}", stage.object_summary());
+    };
+    let run = |label: &str, stage: &mut MenuStage, cycle: &dyn Fn(&mut MenuStage)| {
+        for _ in 0..5 {
+            cycle(stage);
+        }
+        let a = LIVE.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            cycle(stage);
+        }
+        eprintln!("BISECT {label}: +{} KiB over 20 cycles", (LIVE.load(Ordering::Relaxed) - a) / 1024);
+    };
+    run("poster only", &mut stage, &|s| {
+        s.load_challenge_screens(&read_set).unwrap();
+        let view = skate_core::challenges::poster::PosterView { challenge_id: "x".into(), can_sign_up: true, ..Default::default() };
+        s.poster().poster = Some(skate_core::challenges::poster::Poster::new(view));
+        frames(s, 40);
+        s.update_keys(vec![(APT_NEXT, 0)], 1.0 / 60.0);
+        settle(s);
+    });
+    run("end dialog only", &mut stage, &|s| {
+        s.load_challenge_screens(&read_set).unwrap();
+        s.end_dialog().dialog.passed = true;
+        s.end_dialog().open = true;
+        frames(s, 40);
+        s.update_keys(vec![(APT_NEXT, 0)], 1.0 / 60.0);
+        settle(s);
+    });
+    run("reward only", &mut stage, &|s| {
+        s.load_challenge_screens(&read_set).unwrap();
+        s.rewards().view.next_milestone = 15_000.0;
+        s.rewards().open = Some((skate_core::career::presentation::Screen::Summary, 0));
+        frames(s, 40);
+        s.rewards().open = None;
+        settle(s);
+    });
+}

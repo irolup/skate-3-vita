@@ -185,6 +185,14 @@ impl Catalog {
         self.by_id.get(id).map(|&i| &self.items[i])
     }
 
+    /// The item a lesson's model id names (a decimal id in the script): the catalogue id itself, or a terrain piece's model id
+    /// (`2C70_1707_…`), which is its item's (`2C70_1703_…`) with another class.
+    pub fn item_for_model(&self, model: u64) -> Option<&Item> {
+        self.item(&format!("{model:016X}")).or_else(|| {
+            (model >> 32 == 0x2C70_1707).then(|| self.item(&format!("{:016X}", (0x2C70_1703u64 << 32) | (model & 0xFFFF_FFFF)))).flatten()
+        })
+    }
+
     /// The item a template belongs to (the first, when items share one).
     pub fn by_template(&self, template: &str) -> Option<&Item> {
         self.by_template.get(template).map(|&i| &self.items[i])
@@ -213,6 +221,24 @@ impl Catalog {
                     subs.push((sub.clone(), ids));
                 }
             }
+            if !subs.is_empty() {
+                out.push((category.key.clone(), subs));
+            }
+        }
+        out
+    }
+
+    /// The listing under a challenge's catalogue filter (ObjectDropper.SetCatalogFilter, film_skpk_univ_01): exactly
+    /// the items `ids` names, each shown (no family grouping), in the tree's order.
+    pub fn listing_of(&self, ids: &[String]) -> Vec<(String, Vec<(String, Vec<String>)>)> {
+        let mut out = Vec::new();
+        for category in &self.categories {
+            let subs: Vec<(String, Vec<String>)> = category
+                .subs
+                .iter()
+                .map(|sub| (sub.clone(), self.in_sub(sub).filter(|i| i.held_as().is_some() && ids.iter().any(|id| id.eq_ignore_ascii_case(&i.id))).map(|i| i.id.clone()).collect::<Vec<_>>()))
+                .filter(|(_, ids)| !ids.is_empty())
+                .collect();
             if !subs.is_empty() {
                 out.push((category.key.clone(), subs));
             }

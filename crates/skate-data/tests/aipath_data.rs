@@ -13,6 +13,13 @@ use std::path::PathBuf;
 const COPIES: usize = 3_891;
 const UNIQUE: usize = 1_691;
 const NODE_COPIES: usize = 389_676;
+/// The stock disc's city districts; the totals count only these packs (an install exported with DLC adds packs for
+/// the DLC parks, e.g. AGPark, SanitariumDLC, which carry their own path tags).
+const BASE_DISTRICTS: [&str; 3] = ["DownTown", "Industrial", "University"];
+
+fn is_base_pack(path: &std::path::Path) -> bool {
+    path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| BASE_DISTRICTS.contains(&s))
+}
 
 /// (source name, paths in it) for every configured source.
 fn sources() -> Option<Vec<(String, Vec<AiPath>)>> {
@@ -29,7 +36,7 @@ fn sources() -> Option<Vec<(String, Vec<AiPath>)>> {
             let mut out = Vec::new();
             for entry in std::fs::read_dir(&folder).unwrap() {
                 let path = entry.unwrap().path();
-                if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                if path.extension().and_then(|e| e.to_str()) != Some("bin") || !is_base_pack(&path) {
                     continue;
                 }
                 let bytes = std::fs::read(&path).unwrap();
@@ -165,8 +172,10 @@ fn packs_keep_tile_copies_and_district_dedupe_matches() {
             path.display()
         );
         let (paths, conflicts) = aipath::district_paths(&tiles).unwrap();
-        assert_eq!(conflicts, 0);
-        unique += paths.len();
+        assert_eq!(conflicts, 0, "{}", path.display());
+        if is_base_pack(&path) {
+            unique += paths.len();
+        }
     }
     assert_eq!(unique, UNIQUE);
 }

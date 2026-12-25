@@ -133,6 +133,18 @@ pub struct Dropper {
     /// The template world the park started from (a `.park` header's origin): the map's Fullpark, or the layout laid
     /// over it last.
     pub origin: u64,
+    /// skate_vita (CS): the running challenge's own movable objects (its mission hull's DMOs), scene items while it
+    /// lasts: drawn, pushed and grabbed as dropped props, left out of the park (not saved, no unsaved edits).
+    challenge: Vec<u32>,
+    /// A lesson's input filter, kept for an editor that opens later (the editor is made when it opens).
+    filter: Option<BTreeSet<String>>,
+    /// A running challenge's turn for items taken from the catalogue (ObjectDropper.SetCachedOrientation).
+    cached_rotation: Option<glam::Quat>,
+    /// Pieces came, went or moved since the last weld ([`Self::weld`]).
+    unwelded: bool,
+    /// The groups of touching pieces as last welded, and the stock pieces standing on their cover for one.
+    welds: BTreeSet<Vec<(u32, [u32; 12])>>,
+    covered: BTreeSet<u32>,
 }
 
 /// A Park Setup lot (retail FE state 0x3A): its world, display name, unlock key and templates.
@@ -251,6 +263,12 @@ impl Dropper {
             lots,
             stock_worlds,
             origin,
+            challenge: Vec::new(),
+            cached_rotation: None,
+            filter: None,
+            unwelded: false,
+            welds: BTreeSet::new(),
+            covered: BTreeSet::new(),
         })
     }
 
@@ -270,6 +288,8 @@ impl Dropper {
                 editor.fix_camera();
             }
             editor.set_listing(listing);
+            editor.cached_rotation = self.cached_rotation;
+            editor.set_filter(self.filter.clone());
             editor.take_posts();
             self.editor = Some(editor);
             self.fresh = true;
@@ -285,6 +305,29 @@ impl Dropper {
     pub(crate) fn set_limits(&mut self, limits: super::Limits) {
         if let Some(editor) = self.editor.as_mut() {
             editor.limits = limits;
+        }
+    }
+
+    /// A new catalogue listing for the open editor (a challenge's filter set or cleared).
+    pub(crate) fn set_listing(&mut self, listing: super::Listing) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.set_listing(listing);
+        }
+    }
+
+    /// The turn items taken from the catalogue start with, now and in later editors (None: unturned).
+    pub(crate) fn set_cached_rotation(&mut self, rotation: Option<glam::Quat>) {
+        self.cached_rotation = rotation;
+        if let Some(editor) = self.editor.as_mut() {
+            editor.cached_rotation = rotation;
+        }
+    }
+
+    /// A lesson's input filter (None: every action), for the editor open now and the ones that open later.
+    pub(crate) fn set_filter(&mut self, allowed: Option<BTreeSet<String>>) {
+        self.filter = allowed.clone();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.set_filter(allowed);
         }
     }
 
@@ -355,6 +398,205 @@ impl Dropper {
         }
     }
 
+    /// Drops a challenge's objects (prop template, position, rotation) as the catalogue item of that template; the scene
+    /// id of each, None for a template the catalogue lacks. Not an edit of the park.
+    pub(crate) fn place_challenge_props(&mut self, props: &[(String, Vec3, glam::Quat)], physics: &mut GamePhysics, asset_root: &Path) -> Vec<Option<u32>> {
+        let dirty = self.dirty;
+        let ids: Vec<Option<u32>> = props
+            .iter()
+            .map(|(template, position, rotation)| {
+                let item = self.catalog.items.iter().find(|i| i.template.as_deref() == Some(template.as_str()))?.id.clone();
+                let id = self.scene_mut().drop_item(&item, *position, *rotation);
+                self.apply(&Event::Placed(id), physics, asset_root);
+                if let Some(pose) = self.scene().get(id).map(|p| p.affine()) {
+                    physics.rest_dropped(id, &pose);
+                }
+                Some(id)
+            })
+            .collect();
+        self.challenge.extend(ids.iter().flatten());
+        self.dirty = dirty;
+        ids
+    }
+
+    /// A challenge's static scenery (its mission hulls'; catalogue templates in world space): fixed pieces the editor
+    /// cannot pick up, gone with the challenge's objects. Returns how many stand.
+    pub(crate) fn place_challenge_scenery(&mut self, templates: &[u64], physics: &mut GamePhysics, asset_root: &Path) -> usize {
+        if templates.is_empty() {
+            return 0;
+        }
+        let props: Vec<(String, Vec3, glam::Quat)> = templates.iter().map(|t| (format!("{t:016X}"), Vec3::ZERO, glam::Quat::IDENTITY)).collect();
+        let ids: Vec<u32> = self.place_challenge_props(&props, physics, asset_root).into_iter().flatten().collect();
+        self.scene_mut().locked.extend(&ids);
+        ids.len()
+    }
+
+    /// A lesson's Terrain.Spawn: a park piece of the catalogue item `model` names, standing at `at` under the terrain id
+    /// the script was given. Not an edit of the park (it goes with the lesson, like a film's objects).
+    pub(crate) fn spawn_piece(&mut self, terrain_id: u32, model: u64, at: Vec3, rotation: glam::Quat, physics: &mut GamePhysics, asset_root: &Path) -> bool {
+        let Some(item) = self.catalog.item_for_model(model).map(|i| i.id.clone()) else { return false };
+        let id = super::scene::scene_of(terrain_id);
+        let dirty = self.dirty;
+        self.scene_mut().drop_item_as(id, &item, at, rotation);
+        self.apply(&Event::Placed(id), physics, asset_root);
+        self.challenge.push(id);
+        self.dirty = dirty;
+        true
+    }
+
+    /// Terrain.Lock / Unlock: the editor cannot pick the pieces up (or can again).
+    pub(crate) fn lock_pieces(&mut self, terrain_ids: &[u32], lock: bool) {
+        for &t in terrain_ids {
+            let id = super::scene::scene_of(t);
+            if lock {
+                self.scene_mut().locked.insert(id);
+            } else {
+                self.scene_mut().locked.remove(&id);
+            }
+        }
+    }
+
+    /// Terrain.LockTerrainPiecesInVolume: the pieces whose middle `inside` holds are locked (or freed).
+    pub(crate) fn lock_where(&mut self, lock: bool, inside: &dyn Fn(Vec3) -> bool) {
+        let ids: Vec<u32> = self.scene().items.iter().filter(|p| !self.is_spawner_item(p) && !self.challenge.contains(&p.id) && inside(self.middle(p))).map(|p| p.id).collect();
+        for id in ids {
+            if lock {
+                self.scene_mut().locked.insert(id);
+            } else {
+                self.scene_mut().locked.remove(&id);
+            }
+        }
+    }
+
+    /// Terrain.UnlockTerrain.
+    pub(crate) fn unlock_all(&mut self) {
+        self.scene_mut().locked.clear();
+    }
+
+    /// Terrain.CullTerrainPiecesInVolume: the pieces whose middle `inside` holds are taken out of the park (the layout comes back
+    /// with the next lay; not an edit).
+    pub(crate) fn cull_where(&mut self, inside: &dyn Fn(Vec3) -> bool, physics: &mut GamePhysics, asset_root: &Path) {
+        let ids: Vec<u32> = self.scene().items.iter().filter(|p| !self.is_spawner_item(p) && !self.challenge.contains(&p.id) && inside(self.middle(p))).map(|p| p.id).collect();
+        let dirty = self.dirty;
+        for id in ids {
+            if self.scene_mut().remove(id) {
+                self.apply(&Event::Removed(id), physics, asset_root);
+            }
+        }
+        self.dirty = dirty;
+    }
+
+    /// ClearDMOsWithinVolume: like `cull_where`, but only the dynamic props (the DMOs); the park's pieces stay.
+    pub(crate) fn cull_props_where(&mut self, inside: &dyn Fn(Vec3) -> bool, physics: &mut GamePhysics, asset_root: &Path) {
+        let ids: Vec<u32> = self
+            .scene()
+            .items
+            .iter()
+            .filter(|p| self.catalog.item(&p.item).is_some_and(|i| i.part == super::catalog::Part::Props && !i.is_spawner()) && inside(self.middle(p)))
+            .map(|p| p.id)
+            .collect();
+        let dirty = self.dirty;
+        for id in ids {
+            if self.scene_mut().remove(id) {
+                self.apply(&Event::Removed(id), physics, asset_root);
+            }
+        }
+        self.dirty = dirty;
+    }
+
+    fn is_spawner_item(&self, p: &super::scene::Placed) -> bool {
+        self.catalog.item(&p.item).is_some_and(|i| i.is_spawner())
+    }
+
+    /// An item's middle: its footprint's middle on its base, turned and placed (where a lesson's volumes test it).
+    fn middle(&self, p: &super::scene::Placed) -> Vec3 {
+        let pivot = self.catalog.item(&p.item).map_or(Vec3::ZERO, |i| {
+            let [lo, hi] = i.cost.bounds;
+            Vec3::new((lo[0] + hi[0]) * 0.5, 0.0, (lo[2] + hi[2]) * 0.5) * p.scale
+        });
+        p.position + p.rotation * pivot
+    }
+
+    /// A piece's box for Terrain.IsInVolume.
+    fn piece_sight(&self, id: u32, item: &str, position: Vec3, rotation: glam::Quat, scale: Vec3, tint: u8) -> crate::challenges::PieceSight {
+        let [lo, hi] = self.catalog.item(item).map_or([[0.0; 3]; 2], |i| i.cost.bounds);
+        let (lo, hi) = (Vec3::from(lo) * scale, Vec3::from(hi) * scale);
+        crate::challenges::PieceSight {
+            id,
+            middle: (position + rotation * ((lo + hi) * 0.5)).to_array(),
+            axes: [Vec3::X, Vec3::Y, Vec3::Z].map(|a| (rotation * a).to_array()),
+            half: ((hi - lo) * 0.5).abs().to_array(),
+            tint,
+        }
+    }
+
+    /// What a lesson's ObjectDropper.* and Terrain.* calls read this tick.
+    pub(crate) fn lesson_sight(&self) -> crate::challenges::DropperSight {
+        use crate::challenges::{DropperSight, PieceSight};
+        let scene = self.scene();
+        let editor = self.editor();
+        let mut sight = DropperSight::default();
+        let mut held_id = None;
+        if let Some(e) = editor {
+            sight.open = true;
+            sight.catalog = e.mode == super::Mode::Catalog;
+            sight.held_item = e.held.as_ref().and_then(|h| u64::from_str_radix(&h.item, 16).ok());
+            sight.selected = e.held.as_ref().map_or(0, |h| 1 + h.others.len() as u32);
+            sight.held_at = e.held_pose().zip(e.held.as_ref()).map(|((at, turn), h)| (at + turn * h.pivot).to_array());
+            sight.held_axes = e.held_pose().map(|(_, turn)| [(turn * Vec3::X).to_array(), (turn * Vec3::Y).to_array()]);
+            (sight.manipulate, sight.free_cam, sight.group_select, sight.quick_menu, sight.visual) = e.lesson_modes();
+            held_id = e.held_terrain_id();
+            sight.held_id = held_id.unwrap_or(0);
+            let ids: Vec<u32> = if e.mode == super::Mode::Group { e.group.clone() } else { e.highlighted().into_iter().collect() };
+            sight.highlighted = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let p = scene.get(id)?;
+                    Some((super::scene::terrain_of(id), u64::from_str_radix(&p.item, 16).ok()?))
+                })
+                .collect();
+        }
+        let held_source = editor.and_then(|e| e.held.as_ref()).and_then(|h| h.source.map(|s| super::scene::terrain_of(s.0)));
+        for p in scene.items.iter().filter(|p| p.origin == Origin::Dropped && !self.is_spawner_item(p)) {
+            let id = super::scene::terrain_of(p.id);
+            if held_source != Some(id) {
+                sight.pieces.push(self.piece_sight(id, &p.item, p.position, p.rotation, p.scale, p.tint));
+            }
+        }
+        // The item in hand: where it stands now (a new one has the id it will be placed under).
+        if let (Some(id), Some(((at, turn), held))) = (held_id, editor.and_then(|e| e.held_pose().zip(e.held.as_ref()))) {
+            sight.pieces.push(self.piece_sight(id, &held.item, at, turn, Vec3::ONE, held.tint));
+        }
+        sight
+    }
+
+    /// Takes the challenge's objects out of the world again.
+    pub(crate) fn remove_challenge_props(&mut self, physics: &mut GamePhysics, asset_root: &Path) {
+        self.scene_mut().locked.clear();
+        let dirty = self.dirty;
+        for id in std::mem::take(&mut self.challenge) {
+            if self.scene_mut().remove(id) {
+                self.apply(&Event::Removed(id), physics, asset_root);
+            }
+        }
+        self.dirty = dirty;
+    }
+
+    /// A skate.Park piece's rail ids ([spline id, type signature]: the catalogue item's `grind_splines`): scene item
+    /// `id` (a layout piece's MOBJ id or a drop), its rail `rail`.
+    pub(crate) fn piece_rail_guids(&mut self, id: u32, rail: usize, asset_root: &Path) -> Option<[u64; 2]> {
+        let item = self.scene().get(id)?.item.clone();
+        self.item(asset_root, &item)?.rails.get(rail).map(|r| r.guids)
+    }
+
+    /// A challenge object's position now (its body's, or where it was placed).
+    pub(crate) fn challenge_prop_position(&self, id: u32, physics: &GamePhysics) -> Option<Vec3> {
+        if let Some((o, _)) = physics.dropped_body(id).and_then(|b| physics.prop_dynamics().and_then(|d| d.pose(b))) {
+            return Some(Vec3::new(o.x, o.y, o.z));
+        }
+        self.scene().get(id).map(|p| p.position)
+    }
+
     /// The edits to save, when the world changed since the last call.
     pub(crate) fn take_save(&mut self) -> Option<super::save::Saved> {
         std::mem::take(&mut self.dirty).then(|| super::save::Saved::of(self.scene(), &self.authored))
@@ -385,7 +627,11 @@ impl Dropper {
         for id in dropped {
             physics.remove_dropped(id);
         }
+        // A challenge's objects were drops: gone with them.
+        self.challenge.clear();
+        (self.unwelded, self.welds, self.covered) = (false, BTreeSet::new(), BTreeSet::new());
         for id in self.authored.clone() {
+            physics.cover_moved_piece(id, None);
             if let Err(error) = physics.pose_park_piece(id, PiecePose::Authored) {
                 tracing::warn!("SKATE_DROPPER: reset {id}: {error}");
             }
@@ -410,18 +656,155 @@ impl Dropper {
         self.items.get(&template).cloned()
     }
 
+    /// Whether the placed pieces wait for their weld (the editor closed: retail welds the park when it closes).
+    pub(crate) fn needs_weld(&self) -> bool {
+        self.unwelded && self.editor.is_none()
+    }
+
+    /// Welds the placed pieces that touch, as retail's fuser does for its whole park (`827762D0`). Ours keeps the stock
+    /// layout's baked weld, so only the placed and moved pieces and the stock pieces they stand against take part: such a
+    /// stock piece gives its rows for its cover while the neighbour stands there. Groups that did not change are skipped.
+    pub(crate) fn weld(&mut self, physics: &mut GamePhysics, asset_root: &Path) {
+        self.unwelded = false;
+        let started = std::time::Instant::now();
+        struct Piece {
+            id: u32,
+            item: String,
+            pose: [f32; 12],
+            lo: Vec3,
+            hi: Vec3,
+            /// Placed or moved by someone; else a stock piece where the layout has it.
+            loose: bool,
+        }
+        let mut pieces: Vec<Piece> = Vec::new();
+        for p in &self.scene().items {
+            let Some(entry) = self.catalog.item(&p.item).filter(|i| i.part == Part::Terrain && i.template.is_some()) else { continue };
+            let loose = match p.origin {
+                Origin::Dropped => true,
+                Origin::Authored { position, rotation, scale, .. } => !to_glam(&p.affine()).abs_diff_eq(to_glam(&super::scene::affine(position, rotation, scale)), 1e-4),
+            };
+            // A mirrored stock piece keeps its rows (its shape's faces would turn inside out).
+            if !loose && (!physics.park_piece_solid(p.id) || p.scale.x * p.scale.y * p.scale.z < 0.0) {
+                continue;
+            }
+            let pose = p.affine();
+            let m = to_glam(&pose);
+            let [lo, hi] = entry.cost.bounds.map(Vec3::from);
+            let corners = (0..8).map(|c| m.transform_point3(Vec3::new(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z })));
+            let (lo, hi) = corners.fold((Vec3::MAX, Vec3::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            pieces.push(Piece { id: p.id, item: p.item.clone(), pose, lo: lo - 0.01, hi: hi + 0.01, loose });
+        }
+        let touch = |a: &Piece, b: &Piece| a.lo.cmple(b.hi).all() && b.lo.cmple(a.hi).all();
+        // 2: welded here; 1: only there for the seams of a stock piece that is.
+        let mut role: Vec<u8> = pieces.iter().map(|p| if p.loose { 2 } else { 0 }).collect();
+        for i in 0..pieces.len() {
+            if role[i] == 0 && pieces.iter().any(|p| p.loose && touch(p, &pieces[i])) {
+                role[i] = 3;
+            }
+        }
+        for i in 0..pieces.len() {
+            if role[i] == 0 && (0..pieces.len()).any(|k| role[k] == 3 && touch(&pieces[k], &pieces[i])) {
+                role[i] = 1;
+            }
+        }
+        // The stock pieces no longer beside a placed one go back to their baked rows.
+        let covered: BTreeSet<u32> = (0..pieces.len()).filter(|&i| role[i] == 3).map(|i| pieces[i].id).collect();
+        for id in self.covered.difference(&covered) {
+            if pieces.iter().any(|p| p.id == *id && !p.loose) {
+                physics.cover_moved_piece(*id, None);
+                if let Err(error) = physics.pose_park_piece(*id, PiecePose::Authored) {
+                    tracing::warn!("SKATE_DROPPER: uncover {id}: {error}");
+                }
+            }
+        }
+        // The groups that touch.
+        let mut group: Vec<usize> = (0..pieces.len()).collect();
+        fn root(group: &mut [usize], mut i: usize) -> usize {
+            while group[i] != i {
+                group[i] = group[group[i]];
+                i = group[i];
+            }
+            i
+        }
+        for i in 0..pieces.len() {
+            for k in 0..i {
+                if role[i] > 0 && role[k] > 0 && touch(&pieces[i], &pieces[k]) {
+                    let (a, b) = (root(&mut group, i), root(&mut group, k));
+                    group[a] = b;
+                }
+            }
+        }
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in (0..pieces.len()).filter(|&i| role[i] > 0) {
+            let r = root(&mut group, i);
+            groups.entry(r).or_default().push(i);
+        }
+        let mut welds = BTreeSet::new();
+        let (mut welded, mut triangles) = (0, 0);
+        for members in groups.values() {
+            let key: Vec<(u32, [u32; 12])> = members.iter().map(|&i| (pieces[i].id, pieces[i].pose.map(f32::to_bits))).collect();
+            if self.welds.contains(&key) {
+                welds.insert(key);
+                continue;
+            }
+            // Loads what is not loaded, and covers the stock pieces.
+            for &i in members {
+                let p = &pieces[i];
+                let Some(item) = self.item(asset_root, &p.item) else { continue };
+                if role[i] == 3 && !physics.is_covered(p.id) {
+                    physics.cover_moved_piece(p.id, Some((&item, &p.pose)));
+                    if physics.is_covered(p.id) {
+                        if let Err(error) = physics.hide_park_rows(p.id) {
+                            tracing::warn!("SKATE_DROPPER: cover {}: {error}", p.id);
+                        }
+                    }
+                }
+            }
+            let list: Vec<_> = members
+                .iter()
+                .filter_map(|&i| {
+                    let item = self.items.get(self.catalog.item(&pieces[i].item)?.template.as_ref()?)?;
+                    Some((pieces[i].id, item, pieces[i].pose, role[i] > 1))
+                })
+                .collect();
+            welded += list.len();
+            triangles += list.iter().map(|p| p.1.local.len()).sum::<usize>();
+            match physics.weld_pieces(&list) {
+                Ok(()) => {
+                    welds.insert(key);
+                }
+                Err(error) => tracing::warn!("SKATE_DROPPER: weld: {error}"),
+            }
+        }
+        self.welds = welds;
+        self.covered = covered;
+        if welded > 0 {
+            tracing::info!("SKATE_DROPPER_WELD pieces={welded} triangles={triangles} ms={:.1}", started.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+
     /// One editor event in the world.
     fn apply(&mut self, event: &Event, physics: &mut GamePhysics, asset_root: &Path) {
-        if matches!(event, Event::Placed(_) | Event::Removed(_) | Event::Reset(_)) {
+        if matches!(event, Event::Placed(_) | Event::Removed(_)) {
             self.dirty = true;
         }
         // A marker (the spawner, a teleporter) has no model, collision or body.
         let id = match *event {
-            Event::Taken(Some(id)) | Event::Placed(id) | Event::Removed(id) | Event::Reset(id) => Some(id),
+            Event::Taken(Some(id)) | Event::Placed(id) | Event::Removed(id) => Some(id),
             _ => None,
         };
         if id.and_then(|id| self.scene().get(id)).and_then(|p| self.catalog.item(&p.item)).is_some_and(|i| i.template.is_none()) {
             return;
+        }
+        self.unwelded = true;
+        // A park piece that leaves its baked pose loses its cover (CS); one moved gets it again below.
+        if let Event::Taken(Some(id)) | Event::Removed(id) | Event::Placed(id) = *event {
+            if self.authored.contains(&id) {
+                physics.cover_moved_piece(id, None);
+                self.covered.remove(&id);
+            }
+            // Its new instance has its own shape's edges: every group it was in is welded again.
+            self.welds.retain(|g| !g.iter().any(|p| p.0 == id));
         }
         let result = match *event {
             Event::Taken(Some(id)) => {
@@ -442,7 +825,14 @@ impl Dropper {
                         if delta.abs_diff_eq(Affine3A::IDENTITY, 1e-6) {
                             physics.pose_park_piece(id, PiecePose::Authored)
                         } else {
-                            physics.pose_park_piece(id, PiecePose::Moved(from_glam(&delta)))
+                            let moved = physics.pose_park_piece(id, PiecePose::Moved(from_glam(&delta)));
+                            if let Some(item) = self.item(asset_root, &placed.item) {
+                                physics.cover_moved_piece(id, Some((&item, &placed.affine())));
+                                if physics.is_covered(id) {
+                                    let _ = physics.hide_park_rows(id);
+                                }
+                            }
+                            moved
                         }
                     }
                     Origin::Dropped => {
@@ -462,7 +852,6 @@ impl Dropper {
                     Ok(())
                 }
             }
-            Event::Reset(id) => physics.pose_park_piece(id, PiecePose::Authored),
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -575,7 +964,7 @@ impl Dropper {
         let scene = self.scene();
         let id = |item: &str| u64::from_str_radix(item, 16).ok();
         let (mut pieces, mut props) = (Vec::new(), Vec::new());
-        for p in &scene.items {
+        for p in scene.items.iter().filter(|p| !self.challenge.contains(&p.id)) {
             let Some(entry) = self.catalog.item(&p.item).filter(|i| !i.is_spawner()) else { continue };
             let Some(item) = id(&p.item) else { continue };
             if entry.part == Part::Props {
@@ -882,6 +1271,10 @@ impl Dropper {
 }
 
 #[cfg(test)]
+#[path = "reports.rs"]
+mod reports;
+
+#[cfg(test)]
 mod tests {
     use crate::object_dropper::{Event, Mode};
 
@@ -940,6 +1333,69 @@ mod tests {
 
     /// The baked catalogue's sockets: every park piece has some, and two real street pads snap flush side by side.
     /// Data-gated: `SKATE3_ASSET_ROOT` and `SKATE3_CATALOG_PAK`.
+    /// tut_skpk_01's start: the layout laid, its volumes culled and locked, its ramps spawned as editor items the lesson reads by id.
+    #[test]
+    #[ignore = "needs the private install data and a baked catalogue"]
+    fn a_lessons_pieces_spawn_lock_and_cull() {
+        use glam::Vec3;
+        let assets = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("SKATE3_ASSET_ROOT"));
+        crate::physics::dropped::mount_catalog(std::path::Path::new(&std::env::var_os("SKATE3_CATALOG_PAK").expect("SKATE3_CATALOG_PAK")), &assets);
+        let mut map = skate_data::skate_map::SkateMap::load(&assets.join("../maps/StartPark.skate")).unwrap();
+        map.extensions.push(crate::park_bake::bake(&assets, "Starter_Fullpark").unwrap().0);
+        let mut session = crate::live::Session::load_map(&assets, "Normal", Some(map)).unwrap();
+        let neutral = skate_core::input::xbox::XboxState::default();
+        for _ in 0..30 {
+            session.step(neutral);
+        }
+        session.dropper = Some(super::Dropper::load(&assets, &session.physics, Some("StartPark")).unwrap());
+        let layout = skate_data::vfs::read(&assets.join(super::PARKS).join("startpark_tutorialsignup.park")).unwrap();
+        let dropper = session.dropper.as_mut().unwrap();
+        let (kept, dropped, refused) = dropper.load_park(&layout, Some("StartPark"), &mut session.physics, &assets).unwrap();
+        println!("startpark_tutorialsignup: {kept} kept, {dropped} dropped, {refused} refused");
+        let before = dropper.scene().items.len();
+        // Spawn the lesson's ramp where its spawn point is (tut_park_01_ramp2_spawnpoint) under the id the script is given.
+        let id = skate_core::challenges::api::spawn_terrain_id("tut_park_01_ramp2_spawnpoint");
+        assert!(dropper.spawn_piece(id, 523590938363651, Vec3::new(-100.0, 0.5, -8.0), glam::Quat::IDENTITY, &mut session.physics, &assets));
+        assert_eq!(dropper.scene().items.len(), before + 1);
+        assert!(dropper.scene().get(id).is_some(), "the piece stands under the script's id");
+        // Locked pieces cannot be picked; Unlock frees them.
+        dropper.lock_pieces(&[id], true);
+        let catalog = dropper.catalog().clone();
+        assert_ne!(dropper.scene().pick(&catalog, Vec3::new(-100.0, 0.5, -8.0)), Some(id), "locked: not under the cursor");
+        dropper.lock_pieces(&[id], false);
+        assert!(dropper.scene().get(id).is_some());
+        // The lesson sees the piece by its terrain id and where its middle is.
+        let sight = dropper.lesson_sight();
+        assert!(sight.pieces.iter().any(|p| p.id == id), "{:?}", sight.pieces);
+        // A volume's pieces locked and culled: the park's, not the lesson's own.
+        dropper.lock_where(true, &|_| true);
+        assert!(!dropper.scene().locked.is_empty() && !dropper.scene().locked.contains(&id));
+        dropper.unlock_all();
+        assert!(dropper.scene().locked.is_empty());
+        dropper.cull_where(&|_| true, &mut session.physics, &assets);
+        assert!(dropper.scene().items.len() < before);
+        assert!(dropper.scene().get(id).is_some(), "the lesson's own piece stays");
+        // The challenge's pieces go with it.
+        dropper.remove_challenge_props(&mut session.physics, &assets);
+        assert!(dropper.scene().get(id).is_none() && dropper.scene().locked.is_empty());
+    }
+
+    /// The park lessons' model ids (tut_skpk_01..05) name catalogue items, and the catalogue filters keep them.
+    #[test]
+    #[ignore = "needs the private install data and a baked catalogue"]
+    fn the_park_lessons_models_are_catalogue_items() {
+        let assets = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("SKATE3_ASSET_ROOT"));
+        crate::physics::dropped::mount_catalog(std::path::Path::new(&std::env::var_os("SKATE3_CATALOG_PAK").expect("SKATE3_CATALOG_PAK")), &assets);
+        let json: serde_json::Value = serde_json::from_slice(&skate_data::vfs::read(&assets.join(super::CATALOG)).unwrap()).unwrap();
+        let catalog = super::Catalog::from_json(&json).unwrap();
+        for model in [523590938363651u64, 3202084636712960011, 523586643396355, 524020435093251, 3202084636712960006, 3202084636712960007,
+            524007550191363, 523998960256771, 3202084636712960040, 3202084636712960042, 3202084636712961523, 3202084636713157080] {
+            let item = catalog.item_for_model(model);
+            println!("{model:016X}: {:?}", item.map(|i| (&i.id, &i.name, i.template.is_some())));
+            assert!(item.is_some_and(|i| i.template.is_some()), "{model:016X} is not a catalogue item with a model");
+        }
+    }
+
     #[test]
     #[ignore = "needs the private install data and a baked catalogue"]
     fn real_pads_snap_flush() {
@@ -950,8 +1406,10 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&skate_data::vfs::read(&assets.join(super::CATALOG)).unwrap()).unwrap();
         let catalog = super::Catalog::from_json(&json).unwrap();
         let terrain: Vec<_> = catalog.items.iter().filter(|i| i.part == super::Part::Terrain && i.template.is_some()).collect();
-        let without = terrain.iter().filter(|i| i.sockets.is_empty()).count();
-        assert_eq!(without, 0, "every park piece has sockets");
+        // The challenges' own scenery (mission hulls) is among the catalogue's templates and never snapped.
+        let scenery = |n: &str| ["film_", "hom_", "otl_", "photo_"].iter().any(|k| n.starts_with(k));
+        let without: Vec<&String> = terrain.iter().filter(|i| i.sockets.is_empty() && !scenery(&i.name)).map(|i| &i.name).collect();
+        assert!(without.is_empty(), "every park piece has sockets: {without:?}");
         assert_eq!(catalog.items.iter().filter(|i| i.advance_snap()).count(), 180);
         // The Colour page's 64 swatches, white first.
         let tuning = super::Tuning::from_catalog(&json["tuning"]).unwrap();
@@ -1336,11 +1794,90 @@ mod tests {
         }
     }
 
-    /// Closing the park editor puts the skater at the spawner: DownTown's layout start where it stands by default.
+    /// CS: film_univ_09's dumpsters on the StartPark: placed as the challenge's objects, they stand in the world, are
+    /// left out of the park file and go again. Data-gated: `SKATE3_ASSET_ROOT` and `SKATE3_CATALOG_PAK`.
+    #[test]
+    #[ignore = "needs the private install data and a baked catalogue"]
+    fn a_films_objects_stand_in_the_park_but_are_not_part_of_it() {
+        let assets = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("SKATE3_ASSET_ROOT"));
+        crate::physics::dropped::mount_catalog(std::path::Path::new(&std::env::var_os("SKATE3_CATALOG_PAK").expect("SKATE3_CATALOG_PAK")), &assets);
+        let mut map = skate_data::skate_map::SkateMap::load(&assets.join("../maps/StartPark.skate")).unwrap();
+        map.extensions.push(crate::park_bake::bake(&assets, "Starter_Fullpark").unwrap().0);
+        let mut session = crate::live::Session::load_map(&assets, "Normal", Some(map)).unwrap();
+        let neutral = skate_core::input::xbox::XboxState::default();
+        for _ in 0..30 {
+            session.step(neutral);
+        }
+        session.dropper = Some(super::Dropper::load(&assets, &session.physics, Some("StartPark")).unwrap());
+        let progression = skate_data::vfs::read(&assets.join(super::PARKS).join("startpark_progression.park")).unwrap();
+        let dropper = session.dropper.as_mut().unwrap();
+        let (kept, dropped, refused) = dropper.load_park(&progression, Some("StartPark"), &mut session.physics, &assets).unwrap();
+        println!("startpark_progression: {kept} kept, {dropped} dropped, {refused} refused");
+        // The layout's removed railed pieces take their rails away, with a skater holding the rails too (the shared
+        // provider is copied; before, the rails stayed where the pieces were: invisible rails).
+        let gone: Vec<u32> = session.physics.park_railed_pieces().into_iter().filter(|id| dropper.scene().get(*id).is_none()).collect();
+        assert!(!gone.is_empty(), "the layout removes railed pieces");
+        let stale = session.physics.grind_primitives().iter().filter(|p| {
+            let piece = ((p.owner >> 16) & 0xFFFF_FFFF) as u32;
+            p.owner & crate::grind_world::props::PIECE_OWNER_TAG != 0 && gone.contains(&piece) && p.start[1] > -1000.0
+        }).count();
+        assert_eq!(stale, 0, "rails of removed pieces left in the park");
+        // film_skpk_univ_01 grinds a square rail (Grind.IsGrindingGUID of its type signature): the layout's rails
+        // answer with their catalogue item's ids.
+        let rail = dropper.scene().items.iter().find(|p| p.item.eq_ignore_ascii_case("2C70170300030023")).map(|p| p.id).expect("a square rail in the layout");
+        assert_eq!(dropper.piece_rail_guids(rail, 0, &assets).map(|g| g[1]), Some(0x2C70_1707_0003_0023));
+        // film_univ_09's start (-23.3, 3.03, 7.13) stands on a stack of decks the layout moved there: their top has
+        // collision (the start's ground fit-up lands there, not inside them on the floor).
+        let top = session.physics.ground_below(-23.3, 7.13, 3.8).expect("ground under the start");
+        assert!(top > 2.0, "the decks' top under film_univ_09's start: {top}");
+        let dropper = session.dropper.as_mut().unwrap();
+        let at = glam::Vec3::new(-66.05, 0.0, 14.7);
+        let ids = dropper.place_challenge_props(&[("2C701707000600CF".into(), at, glam::Quat::IDENTITY), ("FFFFFFFFFFFFFFFF".into(), at, glam::Quat::IDENTITY)], &mut session.physics, &assets);
+        assert!(ids[0].is_some() && ids[1].is_none(), "{ids:?}");
+        let id = ids[0].unwrap();
+        assert!(session.physics.dropped_body(id).is_some(), "a body in the world");
+        // StartPark authors no grab splines; the dropped dumpster brings its template's from the catalogue.
+        let body = session.physics.dropped_body(id).unwrap();
+        assert!(session.physics.prop_dynamics().unwrap().grab_object(body).is_some(), "the dumpster can be grabbed");
+        for _ in 0..60 {
+            session.step(neutral);
+        }
+        let dropper = session.dropper.as_mut().unwrap();
+        let now = dropper.challenge_prop_position(id, &session.physics).unwrap();
+        assert!(now.distance(at) < 0.5, "it stands where it was placed: {now}");
+        let frame = crate::park_file::ParkFile::parse(&progression).unwrap();
+        let park = dropper.to_park(frame.origin, &frame);
+        assert!(!park.props.iter().any(|p| p.item == 0x2C70_1707_0006_00CF && p.position.distance(at) < 1.0), "not part of the park");
+        dropper.remove_challenge_props(&mut session.physics, &assets);
+        assert!(session.physics.dropped_body(id).is_none(), "gone again");
+        // A restart takes the objects out and puts them back: the decks under the start keep their top.
+        let dumpsters = [("2C701707000600CF".to_string(), at, glam::Quat::IDENTITY), ("2C701707000600CF".to_string(), at + glam::Vec3::X * 3.0, glam::Quat::IDENTITY)];
+        dropper.place_challenge_props(&dumpsters, &mut session.physics, &assets);
+        for _ in 0..3 {
+            let dropper = session.dropper.as_mut().unwrap();
+            dropper.remove_challenge_props(&mut session.physics, &assets);
+            dropper.place_challenge_props(&dumpsters, &mut session.physics, &assets);
+            session.step(neutral);
+            let top = session.physics.ground_below(-23.3, 7.13, 3.8).expect("ground under the start");
+            assert!(top > 2.0, "the decks' top after a restart: {top}");
+        }
+        // Reset All Props during the film undoes the layout and takes the objects; laid again, the start has its top.
+        let dropper = session.dropper.as_mut().unwrap();
+        dropper.reset_all(&mut session.physics, &assets);
+        assert!(dropper.challenge.is_empty(), "the reset took the objects");
+        let (kept, dropped, refused) = dropper.load_park(&progression, Some("StartPark"), &mut session.physics, &assets).unwrap();
+        println!("laid again: {kept} kept, {dropped} dropped, {refused} refused");
+        dropper.place_challenge_props(&dumpsters, &mut session.physics, &assets);
+        session.step(neutral);
+        let top = session.physics.ground_below(-23.3, 7.13, 3.8).expect("ground under the start");
+        assert!(top > 2.0, "the decks' top after a reset and a new lay: {top}");
+    }
+
+    /// Closing the park editor puts the skater back where it was opened; the spawner stands at the layout's start.
     /// Data-gated: `SKATE3_ASSET_ROOT` and `SKATE3_CATALOG_PAK`.
     #[test]
     #[ignore = "needs the private install data and a baked catalogue"]
-    fn closing_the_park_editor_puts_the_skater_at_the_spawner() {
+    fn closing_the_park_editor_puts_the_skater_back() {
         let assets = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("SKATE3_ASSET_ROOT"));
         crate::physics::dropped::mount_catalog(std::path::Path::new(&std::env::var_os("SKATE3_CATALOG_PAK").expect("SKATE3_CATALOG_PAK")), &assets);
         let mut map = skate_data::skate_map::SkateMap::load(&assets.join("../maps/DownTownSkatePark.skate")).unwrap();
@@ -1350,19 +1887,20 @@ mod tests {
         for _ in 0..30 {
             session.step(neutral);
         }
+        let (stood, _) = session.board();
         session.open_editor().unwrap();
         let pose = session.dropper.as_ref().unwrap().spawner_pose().expect("the park's spawner");
         let start = &serde_json::from_slice::<serde_json::Value>(&skate_data::vfs::read(&assets.join(super::CATALOG)).unwrap()).unwrap()["park_starts"]["DownTownSkatePark"][3];
         let start: Vec<f32> = start.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
         assert!((0..3).all(|k| (pose[3][k] - start[k]).abs() < 1e-3), "{pose:?} vs {start:?}");
-        // B closes it (after the editor settled): a few ticks later the skater stands there.
+        // B closes it (after the editor settled): a few ticks later the skater stands where it was opened.
         for buttons in [0u16; 20].into_iter().chain([0x2000; 4]).chain([0; 10]) {
             session.step(skate_core::input::xbox::XboxState { buttons, ..neutral });
         }
         assert!(!session.editor_open());
         let (at, _) = session.board();
-        println!("skater at {at:?}, spawner at {:?}", pose[3]);
-        assert!(glam::Vec2::new(at[0] - pose[3][0], at[2] - pose[3][2]).length() < 1.0);
+        println!("skater at {at:?}, opened at {stood:?}, spawner at {:?}", pose[3]);
+        assert!(glam::Vec2::new(at[0] - stood[0], at[2] - stood[2]).length() < 1.0);
     }
 
     /// The editor in a session on DownTown's park as the Vita loads it: a catalogue ramp placed, one of the park's

@@ -62,6 +62,22 @@ pub(crate) enum StatEvent {
     /// The air ended landed with this many body flips (82773C00, |P+0x2674|).
     BodyFlips(u32),
 }
+/// One banked sequence: its score and whether it ended in a bail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BankedSequence {
+    pub score: i32,
+    pub wiped_out: bool,
+    /// Completed tricks of the sequence by trick category (`catalog::category`; retail `Trick.GetNumTrickType`).
+    pub tricks: [u16; SEQUENCE_CATEGORIES],
+    /// An air of the sequence landed with body flips (retail `didFlip` from `Trick.GetCompletedAirNumFlips`).
+    pub flipped: bool,
+}
+
+/// Trick categories counted per sequence (catalog categories 0..13).
+pub(crate) const SEQUENCE_CATEGORIES: usize = 14;
+
+const BANKED_CAP: usize = 16;
+
 pub(crate) struct Runtime {
     pub data: ScoringData,
     pub(crate) stat_events: Vec<StatEvent>,
@@ -91,10 +107,30 @@ pub(crate) struct Runtime {
     landing_countdown: u32,
     idle_ticks: u32,
     collector_ticks: u32,
+    /// The air collector's raw measurements (82DA8FF8: +0x318 horizontal distance, +0x31C height; 82DA93D8: +0x328
+    /// grab time), snapshotted into the completed-air record when the air ends (82DA8360; upstream 3973c613).
+    air_horizontal: f32,
+    air_height: f32,
+    air_grab_time: f32,
+    completed_airs: Vec<skate_core::challenges::contest_run::CompletedAir>,
+    /// Grind lengths committed (82DA9B08 counted branch: the grind tracker's distance P+0x38F0).
+    completed_grinds: Vec<f32>,
     manual_revert_ticks: u32,
     revert_id: Option<usize>,
     sequence_active: bool,
     sequence_score: f32,
+    banked: Vec<BankedSequence>,
+    /// Keys (hash of the scoring_trick row) of the tricks announced since the last take (retail's began list, research
+    /// b865 §2: BeganTrick). Capped so nothing grows without a reader.
+    announced: Vec<u64>,
+    /// Keys of the tricks completed since the last take, landed and announced (retail's ended list and its trick-done
+    /// message 0x92CC9BBD, b865 §1: DidSpecificTrick and the ThisFrame variants). Bailed and unannounced ones are
+    /// not in it. Capped like `announced`.
+    done: Vec<u64>,
+    seq_tricks: [u16; SEQUENCE_CATEGORIES],
+    seq_flipped: bool,
+    /// The manual held now: (tail, seconds held).
+    manual: Option<(bool, f32)>,
     trick_name: String,
     display_base: String,
     display_spin_degrees: i32,
@@ -134,6 +170,21 @@ pub struct HudFeed {
     pub close_tricks: bool,
 }
 impl Runtime {
+    /// What spectators read (`82E245F0` slot B, b157): the current sequence's points (HUD units) and a bail this tick.
+    pub(crate) fn spectator_feed(&self) -> (i32, bool) {
+        (if self.sequence_active { self.sequence_score as i32 } else { 0 }, self.close_tricks)
+    }
+
+    /// Half turns of spin so far in this air (score state +0x3018; `GetCurrentDegreesOfSpin` / 180).
+    pub(crate) fn half_turns(&self) -> u32 {
+        self.spin_turns.unsigned_abs()
+    }
+
+    /// Body flips so far in this air, unsigned (P+0x2674; GetNumBodyFlips reads abs of it at the landing, b894).
+    pub(crate) fn body_flips(&self) -> u32 {
+        self.body_flip_count.unsigned_abs()
+    }
+
     pub fn load(data: &Collections) -> Result<Self, String> {
         Ok(Self {
             data: ScoringData::load(data)?,
@@ -164,10 +215,21 @@ impl Runtime {
             landing_countdown: 0,
             idle_ticks: 0,
             collector_ticks: 0,
+            air_horizontal: 0.,
+            air_height: 0.,
+            air_grab_time: 0.,
+            completed_airs: Vec::new(),
+            completed_grinds: Vec::new(),
             manual_revert_ticks: 0,
             revert_id: None,
             sequence_active: false,
             sequence_score: 0.,
+            banked: Vec::new(),
+            announced: Vec::new(),
+            done: Vec::new(),
+            seq_tricks: [0; SEQUENCE_CATEGORIES],
+            seq_flipped: false,
+            manual: None,
             trick_name: String::new(),
             display_base: String::new(), display_spin_degrees: 0,
             trick_seq: 0,
@@ -194,6 +256,40 @@ impl Runtime {
     }
     pub(crate) fn sequence_score(&self) -> f32 {
         self.sequence_score
+    }
+    /// The sequences banked since the last call (retail cMsgSequenceComplete, research b841; challenges.rs).
+    pub(crate) fn take_banked(&mut self) -> Vec<BankedSequence> {
+        std::mem::take(&mut self.banked)
+    }
+    pub(crate) fn manual(&self) -> Option<(bool, f32)> {
+        self.manual
+    }
+    pub(crate) fn take_announced(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.announced)
+    }
+
+    pub(crate) fn take_done(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.done)
+    }
+
+    /// skate_vita (Phase 5 C4): `take_banked`, `take_announced` and `take_done` appended to the challenge slot's lists,
+    /// keeping both sides' memory (the challenge host reads them every tick).
+    pub(crate) fn drain_challenge_lists(&mut self, banked: &mut Vec<crate::challenges::Banked>, began: &mut Vec<u64>, done: &mut Vec<u64>,
+                                        airs: &mut Vec<skate_core::challenges::contest_run::CompletedAir>, grinds: &mut Vec<f32>) {
+        airs.append(&mut self.completed_airs);
+        grinds.append(&mut self.completed_grinds);
+        banked.extend(self.banked.drain(..).map(|b| crate::challenges::Banked { score: b.score, wiped_out: b.wiped_out, tricks: b.tricks, flipped: b.flipped }));
+        began.append(&mut self.announced);
+        done.append(&mut self.done);
+    }
+
+    /// The lists kept while no challenge read them (they stop at their caps), dropped when one starts.
+    pub(crate) fn discard_challenge_lists(&mut self) {
+        self.banked.clear();
+        self.announced.clear();
+        self.done.clear();
+        self.completed_airs.clear();
+        self.completed_grinds.clear();
     }
     pub(crate) fn sequence_active(&self) -> bool {
         self.sequence_active
@@ -243,7 +339,17 @@ impl Runtime {
             let (held, distance) = if keep_metric { (0., 0.) } else { (self.held[slot], self.distance[slot]) };
             self.stat_events.push(StatEvent::TrickEnd { id: carrier.scorable.id, success: complete, announced: carrier.announced, held, distance });
             if complete {
-                carrier.complete(self.data.unannounced_factor);
+                // 82DA5F98: only a valid carrier completes, and one completed before its announcement posts nothing.
+                if carrier.complete(self.data.unannounced_factor) && !carrier.unannounced {
+                    if let Some(c) = self.seq_tricks.get_mut(carrier.scorable.score_type) {
+                        *c = c.saturating_add(1);
+                    }
+                    if self.done.len() < 64 {
+                        if let Some(d) = self.data.by_id(carrier.scorable.id) {
+                            self.done.push(skate_data::attrib_hash::hash(d.identifier));
+                        }
+                    }
+                }
                 if self.collector == Collector::Air {
                     self.session
                         .holder
@@ -359,6 +465,9 @@ impl Runtime {
                     .ok_or("Missing announced scorable")?;
                 self.trick_name = d.label.clone();
                 self.display_id = Some(c.scorable.id);
+                if self.announced.len() < 64 {
+                    self.announced.push(skate_data::attrib_hash::hash(d.identifier));
+                }
                 if self.collector == Collector::Air {
                     self.air_display_started = true;
                 }
@@ -400,6 +509,10 @@ impl Runtime {
                     Collector::Offboard => Some(0x140),
                     _ => None,
                 };
+                if slot == 0 && curve == Some(0x460) {
+                    // 82DA97D4: the grab time adds the frame time in the same branch.
+                    self.air_grab_time += f.dt;
+                }
                 if let Some(curve) = curve {
                     c.reward += (self.data.collector.curve(curve, self.held[slot]) * f.dt)
                         * c.announcement_threshold;
@@ -473,6 +586,9 @@ impl Runtime {
             self.bail_seq = self.bail_seq.saturating_add(1);
         }
         self.was_bailing = bailing;
+        // The manual being held (catalog 2 nose / 3 tail) and for how long: the objective Manual.* reads.
+        self.manual = self.carriers.iter().flatten().find(|c| matches!(c.scorable.id, 2 | 3))
+            .map(|c| (c.scorable.id == 3, f.tick.saturating_sub(c.start_tick) as f32 / 60.0));
         self.new_trick = false;
         self.modified_trick = false;
         self.close_tricks = false;
@@ -520,14 +636,26 @@ impl Runtime {
                 .flatten()
                 .last()
                 .map(|c| c.scorable.score_type);
+            if self.collector == Collector::Grind && complete {
+                self.completed_grinds.push(self.distance[0]);
+            }
             for slot in 0..4 {
                 self.finish(slot, complete, false);
             }
             if self.collector == Collector::Air {
                 if complete && self.body_flip_count != 0 {
                     self.stat_events.push(StatEvent::BodyFlips(self.body_flip_count.unsigned_abs()));
+                    self.seq_flipped = true;
                 }
                 if complete {
+                    self.completed_airs.push(skate_core::challenges::contest_run::CompletedAir {
+                        ticks: self.collector_ticks,
+                        horizontal_distance: self.air_horizontal,
+                        height: self.air_height,
+                        grab_time: self.air_grab_time,
+                        spin_half_turns: self.spin_turns,
+                        flips: self.body_flip_count,
+                    });
                     for (i, reward) in self.air_metrics.into_iter().enumerate() {
                         // Skate 3 ExitAir82DA86B4..86F4 credits built-in metric
                         // IDs directly. These have enum metadata, but no VLT
@@ -551,6 +679,7 @@ impl Runtime {
             self.spin_turns = 0;
             self.body_flip_count = 0;
             self.air_metrics = [0.; 5];
+            (self.air_horizontal, self.air_height, self.air_grab_time) = (0., 0., 0.);
             self.air_repetition = 1.;
             self.air_repetition_set = false;
             self.air_factor = 1.;
@@ -656,8 +785,10 @@ impl Runtime {
             let dx = f.position[0] - self.start[0];
             let dz = f.position[2] - self.start[2];
             let scale = self.air_factor * self.air_repetition;
+            self.air_horizontal = (dx * dx + dz * dz).sqrt();
+            self.air_height = self.peak - self.start[1];
             self.air_metrics[0] =
-                self.data.collector.curve(0x3c0, (dx * dx + dz * dz).sqrt()) * scale;
+                self.data.collector.curve(0x3c0, self.air_horizontal) * scale;
             self.air_metrics[1] =
                 self.data.collector.curve(0x410, self.peak - self.start[1]) * scale;
             self.air_metrics[2] = self
@@ -813,6 +944,10 @@ impl Runtime {
             self.sequence_score =
                 self.session
                     .publish_sequence(&self.data.session_rules(), 1., bailout, true);
+            if self.banked.len() < BANKED_CAP {
+                self.banked.push(BankedSequence { score: self.sequence_score as i32, wiped_out: bailout, tricks: self.seq_tricks, flipped: self.seq_flipped });
+            }
+            (self.seq_tricks, self.seq_flipped) = ([0; SEQUENCE_CATEGORIES], false);
             tracing::info!(target: "scoring", "SCORING_BANK tick={} state={} raw={} applied_multiplier={} reward={} next_multiplier={} line={} line_expired={} bail={} teleport={}", f.tick, f.state, raw_reward, applied_multiplier, self.sequence_score, self.session.combo.multiplier, self.session.holder.snapshot.line, self.session.line.expired, bailout, f.teleported);
             if !bailout
                 && !f.teleported

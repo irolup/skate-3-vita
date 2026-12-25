@@ -312,8 +312,40 @@ impl Collections {
                 ));
             }
         }
+        let data = Self::merge_dlc(data, &asset_root.join("private/stock/dlc"), identities);
         CACHE.lock().unwrap().push((path, data.clone()));
         Ok(data)
+    }
+
+    /// The player's DLC packs' rows (setup's `private/stock/dlc/<vault>-collections.json`; upstream `merge_dlc`, research b412 /
+    /// b416, Phase 5 CD): they only add to the disc's (a disc row is never replaced; a repeated DLC row keeps the first) and
+    /// inherit from them. Read in name order; an unreadable file is skipped with a warning, so DLC never blocks the disc data.
+    /// The Vita has no such folder (its collections are the baked `sim.pak`): nothing changes there.
+    fn merge_dlc(data: Self, folder: &Path, mut identities: std::collections::BTreeSet<(String, String)>) -> Self {
+        let Ok(dir) = std::fs::read_dir(folder) else { return data };
+        let mut files: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+        files.sort();
+        let mut collections = data.inner.collections.clone();
+        let before = collections.len();
+        for path in files {
+            let parsed = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Raw>(&b).map_err(|e| e.to_string()));
+            let extra = match parsed {
+                Ok(extra) => extra,
+                Err(e) => {
+                    eprintln!("DLC collections {}: {e}", path.display());
+                    continue;
+                }
+            };
+            for item in extra.collections {
+                if identities.insert((crate::attrib_hash::numeric_name(&item.class_name), crate::attrib_hash::numeric_name(&item.key))) {
+                    collections.push(item);
+                }
+            }
+        }
+        if collections.len() == before {
+            return data;
+        }
+        Self::from(Raw { version: data.inner.version, collections })
     }
 
     pub fn field(&self, class: &str, key: &str, name: &str) -> Result<&Field, String> {

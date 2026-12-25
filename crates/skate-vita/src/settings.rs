@@ -3,7 +3,15 @@
 use vita_platform::controls::{self, StickGain};
 
 pub const PATH: &str = "ux0:data/SKATEVITA/settings.bin";
-const MAGIC: &[u8; 8] = b"SKVSET15";
+const MAGIC: &[u8; 8] = b"SKVSET19";
+/// Version 18: no skater shadow byte (it comes last, after the gains).
+const MAGIC_V18: &[u8; 8] = b"SKVSET18";
+/// Version 17: no music fields.
+const MAGIC_V17: &[u8; 8] = b"SKVSET17";
+/// Version 16: no "all challenges open" byte.
+const MAGIC_V16: &[u8; 8] = b"SKVSET16";
+/// Version 15 (before the Camera Angle setting): the same record without its byte.
+const MAGIC_V15: &[u8; 8] = b"SKVSET15";
 const MAGIC_V14: &[u8; 8] = b"SKVSET14";
 /// Version 13 (before the customisation's unlock-all setting): the same record without its byte.
 const MAGIC_V13: &[u8; 8] = b"SKVSET13";
@@ -31,6 +39,24 @@ const MAGIC_V3: &[u8; 8] = b"SKVSET03";
 const MAGIC_V2: &[u8; 8] = b"SKVSET02";
 /// Version 1 (before the retail menus): the same record without the menu-style byte.
 const MAGIC_V1: &[u8; 8] = b"SKVSET01";
+
+/// The "My music" setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MyMusic {
+    /// The player's songs with the soundtrack.
+    #[default]
+    Mixed,
+    Only,
+    Off,
+}
+
+impl MyMusic {
+    pub const LABELS: [&'static str; 3] = ["With the game's songs", "Only my music", "Off"];
+    #[cfg_attr(not(target_os = "vita"), allow(dead_code))]
+    pub fn from_index(i: u8) -> Self {
+        [Self::Mixed, Self::Only, Self::Off][usize::from(i.min(2))]
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Difficulty {
@@ -80,6 +106,15 @@ pub struct Settings {
     pub controls: controls::Settings,
     /// Master volume 0..=10.
     pub volume: u8,
+    /// Retail's Music Volume row, 0..=10 (Phase 5 C12; under the master volume).
+    pub music_volume: u8,
+    /// The Music Player's mode (`skate_core::music_player::MusicMode` code): a new profile's is 1, the interactive
+    /// music. NOT PORTED YET: the zones (slice M2): until then it plays every song, shuffled.
+    pub music_mode: u8,
+    /// The soundtrack songs turned off in the Music Player, bit `id - 1` (0: every song on).
+    pub music_off: u64,
+    /// The player's own songs ([`MyMusic`]): 0 with the game's, 1 only them, 2 off.
+    pub my_music: u8,
     /// FPS / tick-time overlay.
     pub debug_hud: bool,
     /// Last selected world (index into `packs::WORLDS`).
@@ -108,6 +143,9 @@ pub struct Settings {
     /// Game Settings > Units: imperial (feet) instead of metric on the loading screen's Stats panel (retail's default
     /// metric).
     pub imperial: bool,
+    /// Game Settings > Camera Angle: High instead of Low (retail settings +0xBC, 1 = High). A new settings file starts
+    /// on Low like a new retail profile (`824FFAB0`); files from before the row keep High, the camera they always had.
+    pub camera_high: bool,
     /// The Object Dropper's "All objects" (World > All objects): the catalogue lists every item anywhere, beyond retail's
     /// list for the world (owner 2026-10-29; off by default).
     pub dropper_all: bool,
@@ -122,9 +160,13 @@ pub struct Settings {
     /// The dynamic props' sounds (impacts, rolling and sliding loops; Vita system settings > Prop sounds): on by
     /// default, off frees their voices and keeps their banks from loading.
     pub prop_sounds: bool,
+    /// The skater's shadow on the ground (Vita system settings > Skater shadow): on by default.
+    pub shadow: bool,
     /// The zombie cheat (Extras > Enter Cheat Code `zombie`): for the session only, never saved (retail keeps it on
     /// the simulation, not in the profile, b304).
     pub zombie: bool,
+    /// The mini skaters and hoverboard codes: for the session, and off when Free Play ends (8278E270).
+    pub body_cheats: crate::skin::BodyCheats,
 }
 
 /// The Pedestrians setting's choices: (label, density), retail's Free Play scale semantics
@@ -171,6 +213,15 @@ impl Settings {
         before != (self.traffic, self.pedestrians, self.ai_skaters)
     }
 
+    /// The cheat codes in effect.
+    pub fn cheats_on(&self) -> Vec<&'static str> {
+        use skate_core::cheats;
+        [(self.zombie, cheats::ZOMBIE), (self.body_cheats.mini, cheats::MINISKATERS), (self.body_cheats.hover, cheats::MCFLY)]
+            .into_iter()
+            .filter_map(|(on, id)| on.then_some(id))
+            .collect()
+    }
+
     /// The living world's settings from the menu (traffic on with its density; peds and NPC
     /// skaters are not ported yet).
     pub fn living(&self) -> skate_sim::LivingWorldSettings {
@@ -206,6 +257,10 @@ impl Default for Settings {
             difficulty: Difficulty::Normal,
             controls: controls::Settings::default(),
             volume: 8,
+            music_volume: 10,
+            music_mode: 1,
+            music_off: 0,
+            my_music: 0,
             debug_hud: false,
             world: 3, // BlackBoxPark
             retail_menus: true,
@@ -218,11 +273,14 @@ impl Default for Settings {
             pedestrians: PEDESTRIANS_DEFAULT,
             minimap: true,
             imperial: false,
+            camera_high: false,
             dropper_all: false,
             dropper_free_camera: false,
             cac_unlock_all: false,
             prop_sounds: true,
+            shadow: true,
             zombie: false,
+            body_cheats: Default::default(),
         }
     }
 }
@@ -253,10 +311,17 @@ impl Settings {
             u8::from(self.dropper_free_camera),
             u8::from(self.cac_unlock_all),
             u8::from(self.prop_sounds),
+            u8::from(self.camera_high),
+            // Was "all challenges open", 0 or 1 (removed 24 Dec: the career alone opens challenges); now My music: 0, 2 or 3.
+            if self.my_music == 0 { 0 } else { self.my_music.min(2) + 1 },
+            self.music_volume,
+            self.music_mode,
         ]);
+        b.extend_from_slice(&self.music_off.to_le_bytes());
         for g in [c.left_gain.x, c.left_gain.y, c.right_gain.x, c.right_gain.y] {
             b.extend_from_slice(&g.to_le_bytes());
         }
+        b.push(u8::from(self.shadow));
         b
     }
 
@@ -264,7 +329,7 @@ impl Settings {
         // Version 2 has one more byte (the menu style) after the seven of version 1, version 3
         // two more (the manual meter, the trick analyzer), version 4 another (fast physics),
         // version 5 another (retail audio), version 6 another (traffic), version 7 (AI skaters), 8 / 9
-        // (pedestrians), 10 (minimap), 11 (units), 12 (All objects), 13 (Free camera) and 14 (customisation unlock-all) another each; the gains follow. Older files
+        // (pedestrians), 10 (minimap), 11 (units), 12 (All objects), 13 (Free camera) 14 (customisation unlock-all), 15 (prop sounds), 16 (Camera Angle) and 17 (all challenges open, removed since: its byte is My music) another each; the gains follow. Older files
         // read as the defaults.
         let v1 = b.len() == 8 + 7 + 16 && &b[..8] == MAGIC_V1;
         let v2 = b.len() == 8 + 8 + 16 && &b[..8] == MAGIC_V2;
@@ -280,7 +345,13 @@ impl Settings {
         let v12 = b.len() == 8 + 18 + 16 && &b[..8] == MAGIC_V12;
         let v13 = b.len() == 8 + 19 + 16 && &b[..8] == MAGIC_V13;
         let v14 = b.len() == 8 + 20 + 16 && &b[..8] == MAGIC_V14;
-        if !v1 && !v2 && !v3 && !v4 && !v5 && !v6 && !v7 && !v8 && !v9 && !v10 && !v11 && !v12 && !v13 && !v14 && (b.len() != 8 + 21 + 16 || &b[..8] != MAGIC) {
+        let v15 = b.len() == 8 + 21 + 16 && &b[..8] == MAGIC_V15;
+        let v16 = b.len() == 8 + 22 + 16 && &b[..8] == MAGIC_V16;
+        let v17 = b.len() == 8 + 23 + 16 && &b[..8] == MAGIC_V17;
+        let v19 = b.len() == 8 + 33 + 16 + 1 && &b[..8] == MAGIC;
+        // Version 19 only adds the last byte.
+        let v18 = v19 || (b.len() == 8 + 33 + 16 && &b[..8] == MAGIC_V18);
+        if !v1 && !v2 && !v3 && !v4 && !v5 && !v6 && !v7 && !v8 && !v9 && !v10 && !v11 && !v12 && !v13 && !v14 && !v15 && !v16 && !v17 && !v18 {
             return None;
         }
         let shift = if v1 {
@@ -309,8 +380,14 @@ impl Settings {
             12
         } else if v14 {
             13
-        } else {
+        } else if v15 {
             14
+        } else if v16 {
+            15
+        } else if v17 {
+            16
+        } else {
+            26
         };
         let f = |at: usize| f32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let gain = |v: f32| if v.is_finite() && (0.5..=2.0).contains(&v) { v } else { 1.0 };
@@ -342,7 +419,14 @@ impl Settings {
             dropper_free_camera: !(v1 || v2 || v3 || v4 || v5 || v6 || v7 || v8 || v9 || v10 || v11 || v12) && b[26] != 0,
             cac_unlock_all: !(v1 || v2 || v3 || v4 || v5 || v6 || v7 || v8 || v9 || v10 || v11 || v12 || v13) && b[27] != 0,
             prop_sounds: v1 || v2 || v3 || v4 || v5 || v6 || v7 || v8 || v9 || v10 || v11 || v12 || v13 || v14 || b[28] != 0,
+            camera_high: v1 || v2 || v3 || v4 || v5 || v6 || v7 || v8 || v9 || v10 || v11 || v12 || v13 || v14 || v15 || b[29] != 0,
+            music_volume: if v18 { b[31].min(10) } else { 10 },
+            music_mode: if v18 { b[32].min(2) } else { 1 },
+            music_off: if v18 { u64::from_le_bytes(b[33..41].try_into().unwrap()) } else { 0 },
+            my_music: if v18 { b[30].saturating_sub(1).min(2) } else { 0 },
+            shadow: !v19 || b[57] != 0,
             zombie: false,
+            body_cheats: Default::default(),
         })
     }
 
@@ -369,20 +453,33 @@ mod tests {
         s.controls.dpad_bumpers = true;
         s.controls.left_gain.y = 1.1;
         s.volume = 3;
+        s.music_volume = 4;
+        s.music_mode = 2;
+        s.music_off = 1 << 45 | 5;
+        s.my_music = 2;
+        assert_eq!(Settings::decode(&s.encode()), Some(s.clone()));
+        // A version 18 file (no shadow byte) loads with the shadow on; version 19 keeps it off.
+        s.shadow = false;
+        assert_eq!(Settings::decode(&s.encode()), Some(s.clone()));
+        let mut v18 = b"SKVSET18".to_vec();
+        v18.extend_from_slice(&s.encode()[8..8 + 49]);
+        s.shadow = true;
+        assert_eq!(Settings::decode(&v18), Some(s.clone()));
+        s.my_music = 1;
         s.world = 6;
         s.retail_menus = false;
         assert_eq!(Settings::decode(&s.encode()), Some(s));
         // A version 1 file (no menu-style byte) still loads, with the default for it.
         let mut v1 = b"SKVSET01".to_vec();
         v1.extend_from_slice(&s.encode()[8..8 + 7]);
-        v1.extend_from_slice(&s.encode()[8 + 21..]);
+        v1.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v1).unwrap();
         assert!(loaded.retail_menus && !loaded.manual_meter);
         assert_eq!((loaded.volume, loaded.world, loaded.controls.left_gain.y), (3, 6, 1.1));
         // A version 2 file (no meter byte) loads with the meter off.
         let mut v2 = b"SKVSET02".to_vec();
         v2.extend_from_slice(&s.encode()[8..8 + 8]);
-        v2.extend_from_slice(&s.encode()[8 + 21..]);
+        v2.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v2).unwrap();
         assert!(!loaded.retail_menus && !loaded.manual_meter);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
@@ -391,7 +488,7 @@ mod tests {
         // A version 3 file (no physics byte) loads with fast physics.
         let mut v3 = b"SKVSET03".to_vec();
         v3.extend_from_slice(&s.encode()[8..8 + 10]);
-        v3.extend_from_slice(&s.encode()[8 + 21..]);
+        v3.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v3).unwrap();
         assert!(loaded.fast_physics && loaded.manual_meter);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
@@ -401,7 +498,7 @@ mod tests {
         s.retail_audio = false;
         let mut v4 = b"SKVSET04".to_vec();
         v4.extend_from_slice(&s.encode()[8..8 + 11]);
-        v4.extend_from_slice(&s.encode()[8 + 21..]);
+        v4.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v4).unwrap();
         assert!(loaded.retail_audio && !loaded.fast_physics);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
@@ -412,7 +509,7 @@ mod tests {
         s.traffic = 3;
         let mut v5 = b"SKVSET05".to_vec();
         v5.extend_from_slice(&s.encode()[8..8 + 12]);
-        v5.extend_from_slice(&s.encode()[8 + 21..]);
+        v5.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v5).unwrap();
         assert_eq!((loaded.traffic, loaded.controls.left_gain.y), (TRAFFIC_DEFAULT, 1.1));
         assert_eq!(Settings::decode(&s.encode()), Some(s));
@@ -420,7 +517,7 @@ mod tests {
         s.ai_skaters = false;
         let mut v6 = b"SKVSET06".to_vec();
         v6.extend_from_slice(&s.encode()[8..8 + 13]);
-        v6.extend_from_slice(&s.encode()[8 + 21..]);
+        v6.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v6).unwrap();
         assert!(loaded.ai_skaters && loaded.traffic == 3);
         assert_eq!(Settings::decode(&s.encode()), Some(s));
@@ -428,7 +525,7 @@ mod tests {
         s.pedestrians = 3;
         let mut v7 = b"SKVSET07".to_vec();
         v7.extend_from_slice(&s.encode()[8..8 + 14]);
-        v7.extend_from_slice(&s.encode()[8 + 21..]);
+        v7.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v7).unwrap();
         assert_eq!(loaded.pedestrians, PEDESTRIANS_DEFAULT);
         assert_eq!(Settings::decode(&s.encode()), Some(s));
@@ -436,7 +533,7 @@ mod tests {
         s.minimap = false;
         let mut v9 = b"SKVSET09".to_vec();
         v9.extend_from_slice(&s.encode()[8..8 + 15]);
-        v9.extend_from_slice(&s.encode()[8 + 21..]);
+        v9.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v9).unwrap();
         assert!(loaded.minimap && loaded.pedestrians == 3);
         assert_eq!(Settings::decode(&s.encode()), Some(s));
@@ -444,7 +541,7 @@ mod tests {
         s.imperial = true;
         let mut v10 = b"SKVSET10".to_vec();
         v10.extend_from_slice(&s.encode()[8..8 + 16]);
-        v10.extend_from_slice(&s.encode()[8 + 21..]);
+        v10.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v10).unwrap();
         assert!(!loaded.imperial && !loaded.minimap);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
@@ -453,7 +550,7 @@ mod tests {
         s.dropper_all = true;
         let mut v11 = b"SKVSET11".to_vec();
         v11.extend_from_slice(&s.encode()[8..8 + 17]);
-        v11.extend_from_slice(&s.encode()[8 + 21..]);
+        v11.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v11).unwrap();
         assert!(loaded.imperial && !loaded.dropper_all);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
@@ -462,7 +559,7 @@ mod tests {
         s.dropper_free_camera = true;
         let mut v12 = b"SKVSET12".to_vec();
         v12.extend_from_slice(&s.encode()[8..8 + 18]);
-        v12.extend_from_slice(&s.encode()[8 + 21..]);
+        v12.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v12).unwrap();
         assert!(loaded.dropper_all && !loaded.dropper_free_camera);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
@@ -472,7 +569,7 @@ mod tests {
         s.cac_unlock_all = true;
         let mut v13 = b"SKVSET13".to_vec();
         v13.extend_from_slice(&s.encode()[8..8 + 19]);
-        v13.extend_from_slice(&s.encode()[8 + 21..]);
+        v13.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v13).unwrap();
         assert!(loaded.dropper_free_camera && !loaded.cac_unlock_all);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
@@ -481,15 +578,40 @@ mod tests {
         s.prop_sounds = false;
         let mut v14 = b"SKVSET14".to_vec();
         v14.extend_from_slice(&s.encode()[8..8 + 20]);
-        v14.extend_from_slice(&s.encode()[8 + 21..]);
+        v14.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
         let loaded = Settings::decode(&v14).unwrap();
         assert!(loaded.prop_sounds && loaded.cac_unlock_all);
         assert_eq!(loaded.controls.left_gain.y, 1.1);
         assert!(!Settings::decode(&s.encode()).unwrap().prop_sounds);
         s.prop_sounds = true;
+        // A new settings file starts on the Low camera (a new retail profile); a version 15 file (no Camera Angle byte)
+        // keeps High, the camera the game had before the row.
+        assert!(!Settings::default().camera_high);
+        let mut v15 = b"SKVSET15".to_vec();
+        v15.extend_from_slice(&s.encode()[8..8 + 21]);
+        v15.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
+        let loaded = Settings::decode(&v15).unwrap();
+        assert!(loaded.camera_high && loaded.prop_sounds);
+        assert_eq!(loaded.controls.left_gain.y, 1.1);
+        s.camera_high = true;
+        assert_eq!(Settings::decode(&s.encode()), Some(s.clone()));
+        s.camera_high = false;
+        assert_eq!(Settings::decode(&s.encode()), Some(s.clone()));
+        // A file with the removed "all challenges open" on loads as one that never set My music.
+        let mut opened = s.encode();
+        opened[30] = 1;
+        assert_eq!(Settings::decode(&opened), Some(Settings { my_music: 0, ..s.clone() }));
+        // A version 16 file has no such byte.
+        let mut v16 = b"SKVSET16".to_vec();
+        v16.extend_from_slice(&s.encode()[8..8 + 22]);
+        v16.extend_from_slice(&s.encode()[8 + 33..8 + 49]);
+        let loaded = Settings::decode(&v16).unwrap();
+        assert!(!loaded.camera_high);
+        assert_eq!(loaded.controls.left_gain.y, 1.1);
+        assert_eq!(Settings::decode(&s.encode()), Some(s.clone()));
         assert_eq!(Settings::decode(b"garbage"), None);
         let mut bad = s.encode();
-        bad[29..33].copy_from_slice(&f32::NAN.to_le_bytes());
+        bad[31..35].copy_from_slice(&f32::NAN.to_le_bytes());
         assert_eq!(Settings::decode(&bad).unwrap().controls.left_gain.x, 1.0);
     }
 

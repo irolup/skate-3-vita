@@ -53,22 +53,22 @@ const fn cstr(s: &str) -> &CStr {
 
 /// The movie's stage.
 const STAGE: (f32, f32) = (1280.0, 720.0);
-/// x, y, u, v
-const FLOATS: usize = 4;
+/// x, y, u, v, multiply (4), add (4)
+const FLOATS: usize = 12;
 
 pub struct Apt {
     program: crate::gl::Program,
     vbo: GLuint,
     textures: BTreeMap<String, GLuint>,
     verts: Vec<f32>,
-    multiply: GLint,
-    add: GLint,
+    /// Diagnostics since the last [`Self::take_stats`]: calls, batches, vertices, and microseconds building, uploading and drawing.
+    stats: [u64; 6],
 }
 
 impl Apt {
     /// Call after [`crate::init`].
     pub fn new() -> Self {
-        let program = crate::gl::Program::new("apt", VERT_SRC, FRAG_SRC, &[c"aPosition", c"aTexcoord"]);
+        let program = crate::gl::Program::new("apt", VERT_SRC, FRAG_SRC, &[c"aPosition", c"aTexcoord", c"aMultiply", c"aAdd"]);
         unsafe {
             glUseProgram(program.id);
             let scale = WIDTH as f32 / STAGE.0;
@@ -77,8 +77,7 @@ impl Apt {
             glUniform1i(program.uniform(c"atlas"), 0);
             let mut vbo = 0;
             glGenBuffers(1, &mut vbo);
-            let (multiply, add) = (program.uniform(c"colorMultiply"), program.uniform(c"colorAdd"));
-            let mut apt = Self { program, vbo, textures: BTreeMap::new(), verts: Vec::with_capacity(16 * 1024), multiply, add };
+            let mut apt = Self { program, vbo, textures: BTreeMap::new(), verts: Vec::with_capacity(16 * 1024), stats: [0; 6] };
             // Untextured fills of the movies (an empty texture key).
             apt.add_texture("white", 1, 1, &[255; 4]);
             apt
@@ -101,6 +100,85 @@ impl Apt {
             if let Some(old) = self.textures.insert(key.to_owned(), id) {
                 glDeleteTextures(1, &old);
             }
+        }
+    }
+
+    /// New pixels for the texture under `key` (same size), in its own memory: nothing is allocated when no frame of the
+    /// last few drew it. False: no such texture.
+    pub fn refill_texture(&mut self, key: &str, width: u32, height: u32, rgba: &[u8]) -> bool {
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        let Some(&id) = self.textures.get(key) else { return false };
+        unsafe {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, id);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width as GLsizei, height as GLsizei, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+        }
+        true
+    }
+
+    /// Makes a placeholder texture under `key` and returns its `SceGxmTexture`, which the movie player points at the
+    /// hardware decoder's frame memory (no copy): draws that name `key` then show the live picture (Phase 5 C11f).
+    #[cfg(target_os = "vita")]
+    pub fn add_video_texture(&mut self, key: &str) -> *mut core::ffi::c_void {
+        unsafe {
+            let mut id = 0;
+            glGenTextures(1, &mut id);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, id);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            let blank = [0u8; 16 * 16 * 4];
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA as GLint, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, blank.as_ptr().cast());
+            let gxm = vglGetGxmTexture(GL_TEXTURE_2D);
+            if let Some(old) = self.textures.insert(key.to_owned(), id) {
+                glDeleteTextures(1, &old);
+            }
+            gxm
+        }
+    }
+
+    /// Draws a picture into the texture under `key` (replacing it): `draw` renders with the target bound and its
+    /// viewport set. GL's rows: the first one drawn is the bottom, so `draw` mirrors vertically.
+    #[cfg(target_os = "vita")]
+    pub fn render_texture(&mut self, key: &str, width: u32, height: u32, draw: impl FnOnce()) {
+        let (w, h) = (width as GLsizei, height as GLsizei);
+        unsafe {
+            let (mut id, mut target, mut depth) = (0, 0, 0);
+            glGenTextures(1, &mut id);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, id);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA as GLint, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+            glGenFramebuffers(1, &mut target);
+            glBindFramebuffer(GL_FRAMEBUFFER, target);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0);
+            glGenRenderbuffers(1, &mut depth);
+            glBindRenderbuffer(GL_RENDERBUFFER, depth);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+            glViewport(0, 0, w, h);
+            draw();
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, WIDTH as GLsizei, HEIGHT as GLsizei);
+            // The target's objects go once the GPU is done with them.
+            glFinish();
+            glDeleteFramebuffers(1, &target);
+            glDeleteRenderbuffers(1, &depth);
+            if let Some(old) = self.textures.insert(key.to_owned(), id) {
+                glDeleteTextures(1, &old);
+            }
+        }
+    }
+
+    /// Takes the texture under `key` down (a video texture whose movie ended).
+    pub fn remove_texture_key(&mut self, key: &str) {
+        if let Some(id) = self.textures.remove(key) {
+            unsafe { glDeleteTextures(1, &id) };
         }
     }
 
@@ -173,19 +251,33 @@ impl Apt {
     /// Draws one frame of the movie over whatever is on screen (no clear, no swap).
     /// Batches whose texture was not uploaded are skipped.
     pub fn draw<D: Batch>(&mut self, draws: &[D]) {
+        let t_build = std::time::Instant::now();
         self.verts.clear();
-        let mut batches: Vec<(GLuint, GLint, GLsizei, &D)> = Vec::with_capacity(draws.len());
+        // (texture, first vertex, vertex count). A draw with the same texture as the one before it (a leaderboard's glyph
+        // quads, a row's shapes) joins its batch whatever its colour terms (they are vertex attributes): the vertices are
+        // contiguous in draw order, so one call draws both (Phase 5 C9: vitaGL costs about 70 us a draw call; the race
+        // leaderboard was 3.7 ms).
+        let mut batches: Vec<(GLuint, GLint, GLsizei)> = Vec::with_capacity(draws.len());
         for d in draws {
             let Some(&texture) = self.textures.get(d.texture()) else { continue };
             let first = (self.verts.len() / FLOATS) as GLint;
+            let (multiply, add) = (d.multiply(), d.add());
             for (position, uv) in d.vertices() {
                 self.verts.extend_from_slice(&[position[0], position[1], uv[0], uv[1]]);
+                self.verts.extend_from_slice(&multiply);
+                self.verts.extend_from_slice(&add);
             }
-            batches.push((texture, first, d.vertex_count() as GLsizei, d));
+            match batches.last_mut() {
+                Some(last) if last.0 == texture => last.2 += d.vertex_count() as GLsizei,
+                _ => batches.push((texture, first, d.vertex_count() as GLsizei)),
+            }
         }
         if batches.is_empty() {
             return;
         }
+        let build_us = t_build.elapsed().as_micros() as u64;
+        let mut upload_us = 0;
+        let t_draw = std::time::Instant::now();
         unsafe {
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_CULL_FACE);
@@ -194,24 +286,37 @@ impl Apt {
             glUseProgram(self.program.id);
             glActiveTexture(GL_TEXTURE0);
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
+            let t_upload = std::time::Instant::now();
             glBufferData(GL_ARRAY_BUFFER, (self.verts.len() * size_of::<f32>()) as GLsizei, self.verts.as_ptr().cast(), GL_STREAM_DRAW);
+            upload_us = t_upload.elapsed().as_micros() as u64;
             let stride = (FLOATS * size_of::<f32>()) as GLsizei;
             for index in 0..6 {
                 glDisableVertexAttribArray(index);
             }
-            for (index, offset) in [0usize, 2].into_iter().enumerate() {
+            // position and uv (2 floats each), then the multiply and add terms (4 each).
+            for (index, (offset, size)) in [(0usize, 2), (2, 2), (4, 4), (8, 4)].into_iter().enumerate() {
                 glEnableVertexAttribArray(index as GLuint);
-                glVertexAttribPointer(index as GLuint, 2, GL_FLOAT, GL_FALSE, stride, (offset * size_of::<f32>()) as *const c_void);
+                glVertexAttribPointer(index as GLuint, size, GL_FLOAT, GL_FALSE, stride, (offset * size_of::<f32>()) as *const c_void);
             }
-            for (texture, first, count, d) in batches {
+            self.stats[1] += batches.len() as u64;
+            for (texture, first, count) in batches {
                 glBindTexture(GL_TEXTURE_2D, texture);
-                let (multiply, add) = (d.multiply(), d.add());
-                glUniform4f(self.multiply, multiply[0], multiply[1], multiply[2], multiply[3]);
-                glUniform4f(self.add, add[0], add[1], add[2], add[3]);
                 glDrawArrays(GL_TRIANGLES, first, count);
             }
             glDisable(GL_BLEND);
         }
+        let total_us = t_draw.elapsed().as_micros() as u64;
+        self.stats[0] += 1;
+        self.stats[2] += (self.verts.len() / FLOATS) as u64;
+        self.stats[3] += build_us;
+        self.stats[4] += upload_us;
+        self.stats[5] += total_us.saturating_sub(upload_us);
+    }
+
+    /// (calls, batches, vertices, build ms, upload ms, draw-call ms) since the last call (diagnostics).
+    pub fn take_stats(&mut self) -> (u64, u64, u64, f32, f32, f32) {
+        let s = std::mem::take(&mut self.stats);
+        (s[0], s[1], s[2], s[3] as f32 / 1000.0, s[4] as f32 / 1000.0, s[5] as f32 / 1000.0)
     }
 }
 

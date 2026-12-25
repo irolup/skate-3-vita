@@ -48,7 +48,7 @@ use tracing::{info, warn};
 
 /// The six wheel bones of the car rig [data, V0].
 pub(crate) const WHEEL_BONES: [&str; 6] = ["LeftFront_wheel", "RightFront_wheel", "LeftRear_wheel_1", "RightRear_wheel_1", "LeftRear_wheel_2", "RightRear_wheel_2"];
-/// Default scale on the tint colours: 1, retail (`vehicle_defaultPS` multiplies the colours as
+/// Default scale on the tint colors: 1, retail (`vehicle_defaultPS` multiplies the colors as
 /// they are). A mod overrides it ([`VehicleOverrides::paint_gain`]).
 pub(crate) const PAINT_GAIN: f32 = 1.0;
 /// Solid ids of car proxies: a tag in the top bits keeps them apart from NPCs and mod bodies.
@@ -243,7 +243,7 @@ pub(crate) fn parse_vehicle_data(vehicles: &[u8], tables: Option<&[u8]>) -> Resu
             // Driver block +36 / +20 (`82C42348`, b74).
             h.enabled_chance = num("Hash_50E084076390A573").unwrap_or(h.enabled_chance);
             h.blocked_long_chance = num("Hash_20E9C6487FDDBDE8").unwrap_or(h.blocked_long_chance);
-            // The manoeuvre decider's driver values (b74: driver block +28 go, +24 least loaded; hashed fields).
+            // The maneuver decider's driver values (b74: driver block +28 go, +24 least loaded; hashed fields).
             let m = &mut params.manoeuvre;
             m.lane_change_chance = num("Hash_52CF2CF346699CA1").unwrap_or(m.lane_change_chance);
             m.least_loaded_chance = num("Hash_7C6B48BD9ADF8E6E").unwrap_or(m.least_loaded_chance);
@@ -338,7 +338,7 @@ pub(crate) struct VehicleOverrides {
     pub params: BTreeMap<String, FollowParams>,
     /// Connector choice (retail: least loaded on every car).
     pub connector_choice: ConnectorChoice,
-    /// Scale on both tint colours; `None` = [`PAINT_GAIN`] (1, retail).
+    /// Scale on both tint colors; `None` = [`PAINT_GAIN`] (1, retail).
     pub paint_gain: Option<f32>,
 }
 

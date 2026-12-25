@@ -5,12 +5,16 @@
 
 /// Bytes held (large and small blocks) above which the caches shrink. Besides malloc's overhead (3-4%) the reserved
 /// region and area keep memory idle: 256 KB was refused at 284.6 MB held, with a Challenge Map teleport's tiles coming in.
-const LIMIT: usize = 262_000_000;
+const LIMIT: usize = 254_000_000;
 /// The most a check takes off a budget (a check a second): a replay's eviction runs on the simulation thread.
 const STEP: usize = 1 << 20;
 /// About 10 s of replay in a busy DownTown (2.9 s per MB).
 const MIN_REPLAY: usize = 4 << 20;
 const MIN_ANIMATION: usize = 8 << 20;
+/// The minimums after the heap refused a block, at once and for [`LOW_CHECKS`]: the game goes on with a shorter replay.
+const LOW_REPLAY: usize = 1 << 20;
+const LOW_ANIMATION: usize = 3 << 20;
+const LOW_CHECKS: u32 = 60;
 
 /// The caches' budgets, from the room the rest of the game leaves them. The room is what counts, not what the caches
 /// hold at the moment: going by that, pressure early in a session (both nearly empty) left the replay at its minimum
@@ -19,16 +23,28 @@ pub struct Budgets {
     pub replay: usize,
     pub animation: usize,
     full: (usize, usize),
+    /// Checks left with the low minimums.
+    low: u32,
 }
 
 impl Budgets {
     pub fn new(replay: usize, animation: usize) -> Self {
-        Self { replay, animation, full: (replay, animation) }
+        Self { replay, animation, full: (replay, animation), low: 0 }
+    }
+
+    /// The heap refused a block: both caches go to their low minimum now.
+    pub fn refused(&mut self) {
+        self.low = LOW_CHECKS;
+        (self.replay, self.animation) = (LOW_REPLAY, LOW_ANIMATION);
     }
 
     /// One check with what is held now and what each cache holds. True when a budget changed. The room is shared in
     /// proportion to the full budgets, a budget down by steps and up at once (a cache only grows into it slowly).
     pub fn update(&mut self, held: usize, replay_bytes: usize, animation_bytes: usize) -> bool {
+        if self.low > 0 {
+            self.low -= 1;
+            return false;
+        }
         let room = LIMIT.saturating_sub(held.saturating_sub(replay_bytes + animation_bytes));
         let share = (room as u64 * self.full.1 as u64 / (self.full.0 + self.full.1) as u64) as usize;
         let animation = share.clamp(MIN_ANIMATION, self.full.1);
@@ -74,6 +90,18 @@ mod tests {
             b.update(LIMIT + 50 * MB, b.replay, b.animation);
         }
         assert_eq!((b.replay, b.animation), (MIN_REPLAY, MIN_ANIMATION));
+    }
+
+    #[test]
+    fn a_refused_block_empties_the_caches_at_once_and_they_come_back_later() {
+        let mut b = Budgets::new(24 * MB, 16 * MB);
+        b.refused();
+        assert_eq!((b.replay, b.animation), (LOW_REPLAY, LOW_ANIMATION));
+        for _ in 0..LOW_CHECKS {
+            assert!(!b.update(200_000_000, MB, MB));
+        }
+        assert!(b.update(200_000_000, MB, MB));
+        assert_eq!((b.replay, b.animation), (24 * MB, 16 * MB));
     }
 
     #[test]

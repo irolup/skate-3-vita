@@ -35,20 +35,47 @@ pub fn native_matrix(m: NativeMatrix) -> Mat4 {
 
 /// A clip's local samples at `time`, composed into scene-space bone matrices (upstream `pose`).
 pub fn pose(clip: &SceneClip, time: f32) -> Option<Vec<NativeMatrix>> {
-    let selection = select_frames(time, clip.fps, clip.frames.len(), true, 0.0).ok()?;
+    pose_by(&clip.parents, clip.fps, clip.frames.len(), time, &|frame, bone| clip.frames[frame][bone])
+}
+
+/// The parents [`pose`] composes with: the scene hierarchy has no trajectory link (HIPS parent -1), so the other root
+/// bones hang under bone 0.
+pub fn pose_parents(clip_parents: &[i32]) -> Vec<i32> {
+    clip_parents.iter().enumerate().map(|(bone, &parent)| if parent == -1 && bone != 0 { 0 } else { parent }).collect()
+}
+
+/// [`pose`] over a clip kept compactly (CN2), into `out` (reused every frame: a cutscene's per-frame blocks of 8 KB
+/// fragment the Vita's heap) with `parents` from [`pose_parents`]. False: no pose.
+pub fn pose_compact_into(clip: &skate_data::scene_clip_compact::Compact, parents: &[i32], time: f32, out: &mut Vec<NativeMatrix>) -> bool {
+    let Ok(selection) = select_frames(time, clip.fps, clip.frame_count(), true, 0.0) else { return false };
     let sqt = |w: skate_data::animation_frames::SampleWords| {
         let [sx, sy, sz, x, y, z, w, tx, ty, tz] = w.map(f32::from_bits);
         output::Sqt { scale: [sx, sy, sz, 1.0], rotation: [x, y, z, w], translation: [tx, ty, tz, 1.0] }
     };
-    let locals: Vec<_> = clip.frames[selection.first]
-        .iter()
-        .zip(&clip.frames[selection.second])
-        .map(|(&a, &b)| sample_key(sqt(a), sqt(b), selection))
+    out.clear();
+    out.extend((0..parents.len()).map(|bone| output::sqt_to_matrix(sample_key(sqt(clip.get(selection.first, bone)), sqt(clip.get(selection.second, bone)), selection))));
+    output::compose_hierarchy_in_place(out.len() as i32, parents, -1, out).is_ok()
+}
+
+fn pose_by(
+    clip_parents: &[i32],
+    fps: f32,
+    frames: usize,
+    time: f32,
+    get: &dyn Fn(usize, usize) -> skate_data::animation_frames::SampleWords,
+) -> Option<Vec<NativeMatrix>> {
+    let selection = select_frames(time, fps, frames, true, 0.0).ok()?;
+    let sqt = |w: skate_data::animation_frames::SampleWords| {
+        let [sx, sy, sz, x, y, z, w, tx, ty, tz] = w.map(f32::from_bits);
+        output::Sqt { scale: [sx, sy, sz, 1.0], rotation: [x, y, z, w], translation: [tx, ty, tz, 1.0] }
+    };
+    let locals: Vec<_> = (0..clip_parents.len())
+        .map(|bone| sample_key(sqt(get(selection.first, bone)), sqt(get(selection.second, bone)), selection))
         .collect();
     // The scene hierarchy has no trajectory link (HIPS parent -1); the HIPS delta adds up to identity, so the
     // trajectory carries the body. NOT RETAIL YET: parenting the root bones to it is inferred from the data.
     let parents: Vec<i32> =
-        clip.parents.iter().enumerate().map(|(bone, &parent)| if parent == -1 && bone != 0 { 0 } else { parent }).collect();
+        clip_parents.iter().enumerate().map(|(bone, &parent)| if parent == -1 && bone != 0 { 0 } else { parent }).collect();
     let mut globals: Vec<_> = locals.into_iter().map(output::sqt_to_matrix).collect();
     output::compose_hierarchy_in_place(globals.len() as i32, &parents, -1, &mut globals).ok()?;
     Some(globals)

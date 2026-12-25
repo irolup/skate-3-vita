@@ -412,6 +412,8 @@ pub(crate) struct PedBody {
     /// drops its "SGIntent").
     pub taunt: TauntClip,
     pub plugin_motion: PluginMotionRun,
+    /// The head look-at controller (`82E27F90`, b1019): stepped by the brain, added to the pose in [`ped_globals`].
+    pub head_look: skate_core::living_world::peds::head_look::HeadLook,
 }
 
 /// Where a ped's taunt clip is.
@@ -812,7 +814,35 @@ pub(crate) fn follower_offsets(rig: &PedRig, bind: &BTreeMap<usize, Mat4>) -> Ve
 
 /// Model-space bone matrices for a ped pose (column convention, like `puppet_pose`).
 pub(crate) fn ped_globals(rig: &PedRig, body: &PedBody, clips: &dyn PedClips, ahead: f32, followers: &[(usize, usize, Mat4)]) -> Option<Vec<Mat4>> {
-    let locals = body.player.pose(rig, clips, ahead)?;
+    let mut locals = body.player.pose(rig, clips, ahead)?;
+    // The head look on top of the animation (upstream 06f27a5c). skate_vita (performance): the six chain bones go
+    // through a fixed array instead of a copy of every bone's rotation.
+    if !body.head_look.is_centered() {
+        use skate_core::living_world::peds::head_look::BONES;
+        let mut found = [None; BONES.len()];
+        let bones: &[Option<usize>] = if body.head_look.bones.is_empty() {
+            for (slot, name) in found.iter_mut().zip(BONES) {
+                *slot = rig.names.iter().position(|r| r.eq_ignore_ascii_case(name));
+            }
+            &found
+        } else {
+            &body.head_look.bones
+        };
+        let mut rotations = [[0.0f32; 4]; BONES.len()];
+        let mut chain = [None; BONES.len()];
+        for (i, bone) in bones.iter().enumerate().take(BONES.len()) {
+            if let Some(s) = bone.and_then(|b| locals.get(b)) {
+                rotations[i] = s.rotation;
+                chain[i] = Some(i);
+            }
+        }
+        body.head_look.apply(&chain, &mut rotations);
+        for (i, bone) in bones.iter().enumerate().take(BONES.len()) {
+            if let (Some(s), Some(_)) = (bone.and_then(|b| locals.get_mut(b)), chain[i]) {
+                s.rotation = rotations[i];
+            }
+        }
+    }
     let mut g: Vec<Mat4> = PedEvaluator::globals(rig, &locals).into_iter().map(crate::animation::native_matrix).collect();
     for &(i, p, offset) in followers {
         if p < g.len() && i < g.len() {
@@ -1099,7 +1129,7 @@ pub(crate) fn apply_ped_records(decisions: &[Decision], physics: &crate::physics
             tint_a: look.tint_a,
             tint_b: look.tint_b,
         };
-        let body = PedBody { player, path: TestPath::new(s.seed), nav, blocked: 0.0, reaction_due: None, position: at, velocity: Vec3::ZERO, heading: s.heading, ticks: 0, feet_down: [false; 2], body_fall: 0.0, taunt: TauntClip::None, plugin_motion: PluginMotionRun::default() };
+        let body = PedBody { player, path: TestPath::new(s.seed), nav, blocked: 0.0, reaction_due: None, position: at, velocity: Vec3::ZERO, heading: s.heading, ticks: 0, feet_down: [false; 2], body_fall: 0.0, taunt: TauntClip::None, plugin_motion: PluginMotionRun::default(), head_look: Default::default() };
         // Spawn fade in starts at 0 (retail `+576`); the present step raises it.
         peds.index.insert(s.id, PedEntity { ped, body, mind: PedMind::default(), shown: at, alpha: 0.0, lod: 0, pose: None, previous_pose: None, held: None, linked: None });
         peds.events.push(PedEvent::Spawned { id: s.id, entity: look.entity, recipe: look.recipe });
@@ -1181,6 +1211,8 @@ pub(crate) fn advance_peds(
         None => &NoSignals,
     };
     for (k, entity) in list.into_iter().enumerate() {
+        let ped_began = std::time::Instant::now();
+        let ticks_before = entity.body.ticks;
         let (ped, body, mind) = (&entity.ped, &mut entity.body, Some(&entity.mind));
         // OverrideAnimData (zombie mode: the `zombie` set) wins over the ped's own set while its state runs.
         let anim_set = mind.and_then(|m| m.brain.anim_override.as_deref()).filter(|n| data.anim_sets.contains_key(*n)).unwrap_or(&ped.anim_set);
@@ -1625,6 +1657,7 @@ pub(crate) fn advance_peds(
         // cast 2 runs UP from the point to point + 4L and its end (a ceiling, if hit) is the top of cast 3, which runs
         // down to point - 4L. b358: an upward reach of 1.6 m takes no overhead geometry on any map. Retail's own ped
         // render placement (who writes the ped matrix y, `82E221B0`) is not decoded (b360).
+        let probe_began = std::time::Instant::now();
         let mut shown = body.position;
         let reach = GROUND_PROBE_LENGTH;
         if let Some(y) = ground(Some(physics), body.position, reach, reach).or_else(|| {
@@ -1636,6 +1669,14 @@ pub(crate) fn advance_peds(
         }
         entity.shown = shown;
         state.world.update_position(ped.id, body.position.to_array());
+        // skate_vita diagnostic (24 Nov 2026): one pedestrian took 60 ms a tick in follow the leader; which part is it?
+        let total = ped_began.elapsed().as_secs_f32() * 1000.0;
+        if total > 8.0 {
+            static SLOW_PEDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SLOW_PEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+                println!("PED_SLOW #{} {total:.1} ms: steps {} (ticks {}..{}), ground probes {:.1} ms, at {:?}, state {:?}", ped.id.serial, body.ticks - ticks_before, ticks_before, body.ticks, probe_began.elapsed().as_secs_f32() * 1000.0, body.position, body.player.state);
+            }
+        }
     }
 }
 
@@ -1781,6 +1822,9 @@ pub(crate) struct ThinkLocals {
     /// Conversation listeners that get the speech value 41 when they think next (`82E3DAD8`).
     listening: Vec<u64>,
     touchers: BTreeMap<u64, u64>,
+    /// RegisterRecognizer's world list (`826A2E00`, capped by `max_recognizers`, `sub_82E1C538`): peds that recognised
+    /// the player.
+    recognizers: Vec<u64>,
     /// The scatter alarm: its timer, the tick it was last stepped and whether it is up (`skate_core::living_world::peds::scatter`).
     scatter: (f32, Option<u64>, bool),
     /// [`PedState::events`] before this index were read (the chain drops them before the next tick).
@@ -1907,7 +1951,7 @@ pub(crate) fn think_peds(
 ) {
     let PedState { data, index, events, chase_groups, conversations, plugin_props, think, takedowns, .. } = peds;
     let data = &*data;
-    let (greeted, listening, touchers) = (&mut think.greeted, &mut think.listening, &mut think.touchers);
+    let (greeted, listening, touchers, recognizers) = (&mut think.greeted, &mut think.listening, &mut think.touchers, &mut think.recognizers);
     let _scope = skate_core::profile::scope("z_think_peds");
     // A map change (b216; not the first map, whose key goes from none to some): the conversations, chase groups,
     // pending refusals and greetings belong to the old world's peds, and the RNG streams restart from the new
@@ -1922,12 +1966,20 @@ pub(crate) fn think_peds(
         greeted.clear();
         listening.clear();
         touchers.clear();
+        recognizers.clear();
         info!("PED_WORLD_RESET map changed: conversations, chase groups and ped RNG cleared");
     }
     // Streamed-out props (DMO streaming): their plugins are not offered and a ped using one lets go. A world prop's
     // plugin id carries its DMO body id in the low 32 bits (`ped_plugins::map_props`).
     // skate_vita (performance): asked per id (upstream collected every dormant body's id each tick; nothing in this
     // step streams a prop in or out).
+    // A recognizer that left the world leaves the list.
+    if !recognizers.is_empty() {
+        recognizers.retain(|&r| index.keys().any(|id| id.to_u64() == r));
+    }
+    // The ped manager pass posts the skater's score / bail to every ped while there is one (b157).
+    let skater_feed = skater.map(|s| s.scoring.spectator_feed()).filter(|&(score, bail)| score > 0 || bail)
+        .map(|(score, bail)| skate_core::living_world::peds::brain::SkaterFeed { score, bail });
     let dynamics_now = physics.as_ref().and_then(|p| p.prop_dynamics());
     let streamed_out = |plugin_id: u64| dynamics_now.is_some_and(|d| d.is_dormant(plugin_id as u32));
     // Peds whose seat's prop moved this tick (grabbed, pushed, knocked): `82E3DBE0` fires the seated owner's avoid.
@@ -2766,6 +2818,8 @@ pub(crate) fn think_peds(
                 Some((skate_core::living_world::peds::chase::should_block(at, q, v, 0.0, r), g.formation_point(me, q)))
             };
             mind.brain.zombie = settings.zombie;
+            mind.brain.skater_feed = skater_feed;
+            mind.brain.gesture_busy = !body.player.channel_idle();
             // ChaseeIsWipedOut / the takedown gate: a player chasee's wiping-out bit; a ped chasee's flag (brain `+3277`
             // bit 0x04) is not modelled yet (false).
             let wiping_of = |id: u64| id >= PLAYER_TARGET_BASE && wiping.get((id - PLAYER_TARGET_BASE) as usize).copied().unwrap_or(false);
@@ -2778,9 +2832,44 @@ pub(crate) fn think_peds(
                 heading: body.heading,
                 skater: observers.first().map(|o| (o.position, o.velocity)),
                 target_position: &target,
-                chase: skate_core::living_world::peds::brain::ChaseView { me, record, groups: Some(&groups), takedowns: Some(&choose), block: Some(&block), conversation, velocity: Some(&velocity_of), own_velocity: body.velocity.to_array(), wiping: Some(&wiping_of) },
+                chase: skate_core::living_world::peds::brain::ChaseView { me, record, groups: Some(&groups), takedowns: Some(&choose), block: Some(&block), conversation, velocity: Some(&velocity_of), own_velocity: body.velocity.to_array(), wiping: Some(&wiping_of), recognizers: recognizers.len(), can_recognize: settings.ped_brain.values.can_recognize_player },
             };
             controller.update(program, dt, &mut host);
+            // RegisterRecognizer (`826A2E00`): the world list, capped at 16 (`sub_82E1C538`).
+            if mind.brain.recognizer {
+                if !recognizers.contains(&me) && recognizers.len() < settings.ped_brain.values.max_recognizers {
+                    recognizers.push(me);
+                }
+            } else {
+                recognizers.retain(|&r| r != me);
+            }
+            // The head look-at (`82E243D0` -> `82E27F90`, b1019): the top of the attention stack, stepped at 1/60 s.
+            // The ped type's records: `livingworld_entity_headtracking` (on for every shipped type) and its post-adjust
+            // limits (marquee pros `ip_with_skateboard`, the rest `default`).
+            let ped_type = data.catalog.entities.get(&ped.entity);
+            let tracking = ped_type.and_then(|e| e.head_tracking.as_ref()).and_then(|r| data.catalog.head_tracking.get(r)).copied().unwrap_or(true);
+            if settings.ped_brain.head_tracking && tracking {
+                use skate_core::living_world::peds::{brain::LookTarget, head_look};
+                let look_settings = ped_type.and_then(|e| e.postadjust.as_ref()).and_then(|r| data.catalog.head_look.get(r)).unwrap_or(&settings.ped_brain.head_look);
+                let point = match mind.brain.look_at.last() {
+                    Some(LookTarget::Player) => observers.first().map(|o| o.position),
+                    Some(LookTarget::Entity(id)) => target(*id),
+                    Some(LookTarget::Prop(p)) => Some(*p),
+                    Some(LookTarget::Ahead) => None,
+                    // Kind 4, the empty stack (`82E274B8`, b1018): the next path point at eye height.
+                    None => body.nav.corners.get(body.nav.next).map(|c| [c[0], body.position.y + settings.ped_brain.head_look_eye_height, c[2]]),
+                };
+                let eye = settings.ped_brain.head_look_eye_height;
+                let aim = point.map(|p| head_look::target_angles(body.position.to_array(), body.heading, eye, p))
+                    // Straight ahead instead when the path point is 80 deg or more off the facing (`0x820E5748`).
+                    .filter(|a| !(mind.brain.look_at.is_empty() && a.0.abs() >= settings.ped_brain.head_look_path_limit));
+                if body.head_look.bones.is_empty() {
+                    body.head_look.bones = head_look::BONES.iter().map(|n| data.rig.names.iter().position(|r| r.eq_ignore_ascii_case(n))).collect();
+                }
+                for _ in 0..((dt / head_look::STEP).round() as usize).max(1) {
+                    body.head_look.step(look_settings, aim.map(|a| (a.0, a.1)), aim.map_or(1.0, |a| a.2));
+                }
+            }
             // A stored reaction moved to `reaction_due` at Colliding Begin: the body plays it in `advance_peds` later
             // this tick (same fixed tick as the Begin, `8269DA00`); IsPedestrianColliding holds while it plays.
             if let Some(r) = mind.brain.reaction_due.take() {
@@ -2813,7 +2902,7 @@ pub(crate) fn think_peds(
                         heading: body.heading,
                         skater: observers.first().map(|o| (o.position, o.velocity)),
                         target_position: &target,
-                        chase: skate_core::living_world::peds::brain::ChaseView { me, record, groups: Some(&groups), takedowns: Some(&choose), block: Some(&block), conversation, velocity: Some(&velocity_of), own_velocity: body.velocity.to_array(), wiping: Some(&wiping_of) },
+                        chase: skate_core::living_world::peds::brain::ChaseView { me, record, groups: Some(&groups), takedowns: Some(&choose), block: Some(&block), conversation, velocity: Some(&velocity_of), own_velocity: body.velocity.to_array(), wiping: Some(&wiping_of), recognizers: recognizers.len(), can_recognize: settings.ped_brain.values.can_recognize_player },
                     };
                     pc.end_all_behaviors(&mut host);
                     info!("PED_PLUGIN_END ped=#{} graph {old_key} ended (in_plugin={}) tick={tick}", ped.id.serial, mind.brain.in_plugin);
@@ -2838,7 +2927,7 @@ pub(crate) fn think_peds(
                         heading: body.heading,
                         skater: observers.first().map(|o| (o.position, o.velocity)),
                         target_position: &target,
-                        chase: skate_core::living_world::peds::brain::ChaseView { me, record, groups: Some(&groups), takedowns: Some(&choose), block: Some(&block), conversation, velocity: Some(&velocity_of), own_velocity: body.velocity.to_array(), wiping: Some(&wiping_of) },
+                        chase: skate_core::living_world::peds::brain::ChaseView { me, record, groups: Some(&groups), takedowns: Some(&choose), block: Some(&block), conversation, velocity: Some(&velocity_of), own_velocity: body.velocity.to_array(), wiping: Some(&wiping_of), recognizers: recognizers.len(), can_recognize: settings.ped_brain.values.can_recognize_player },
                     };
                     pc.update(&pg.graph.runtime.program, dt, &mut host);
                     if mind.prop.is_some() && pc.frame.current == mind.plugin_state && tick % 150 == 0 {

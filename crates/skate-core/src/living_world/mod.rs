@@ -29,11 +29,11 @@ pub use census::{CensusCircle, CensusGrid, CensusMap, CensusRange, CensusRecord,
 pub use clock::ConsoleClock;
 pub use config::{CensusKindConfig, FreePlay, PopulationConfig, SkaterConfig};
 pub use draw_distance::DrawDistance;
-pub use population::{CallOutcome, LaneState, LivingWorld, TickInputs};
+pub use population::{CallOutcome, LaneState, LivingWorld, ModTraffic, TickInputs};
 pub use rng::Rng;
 pub use skaters::{Companion, SkaterCharacter, SkaterLine, SkaterWorld};
 
-/// World position, metres (engine axes: y up; census grids use x / z).
+/// World position, meters (engine axes: y up; census grids use x / z).
 pub type Vec3 = [f32; 3];
 
 /// The ambient entity kinds the census manages. The discriminants are stable (they go into
@@ -84,7 +84,7 @@ impl LivingWorldId {
 }
 
 /// A point the population is built around: the local skater now, remote players later.
-/// Retail uses the local skater's position (`sub_8245E400`, census circle centre) and its
+/// Retail uses the local skater's position (`sub_8245E400`, census circle center) and its
 /// speed (`|velocity| * 3.6` km/h, `sub_826B7D60`).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Observer {
@@ -112,8 +112,9 @@ pub enum SpawnChoice {
         lane: u8,
         distance: f32,
     },
-    /// NPC skaters: the recorded line (retail 16-byte id) and the `characters_marquee` key.
-    Skater { line: [u8; 16], character: String, slot: u8 },
+    /// NPC skaters: the recorded line (retail 16-byte id), the `characters_marquee` key (the look) and, for a challenge
+    /// actor, its own `ai_skater_profiles` record (the ai_characters row's profile, b993 §2; None: the look's).
+    Skater { line: [u8; 16], character: String, slot: u8, profile: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,7 +125,7 @@ pub struct SpawnRecord {
     pub position: Vec3,
     /// Yaw in radians about +y.
     pub heading: f32,
-    /// Seed of the entity's own sub-RNG (looks, behaviour); derived from the session seed and id.
+    /// Seed of the entity's own sub-RNG (looks, behavior); derived from the session seed and id.
     pub seed: u64,
     /// True for the initial-populate pass (retail spawn record byte 0).
     pub initial: bool,
@@ -133,7 +134,7 @@ pub struct SpawnRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DespawnReason {
-    /// Beyond the cull radius (census: 3-D distance to the circle centre; skaters: 3-D distance
+    /// Beyond the cull radius (census: 3-D distance to the circle center; skaters: 3-D distance
     /// or height difference to the reference).
     Distance,
     /// More ambient skaters than desired (the cull pass despawns the excess).

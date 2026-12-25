@@ -262,6 +262,8 @@ pub struct Vault {
     /// hides until they are granted. [data]
     pub hidden_clothing: Vec<String>,
     pub hidden_sponsors: Vec<String>,
+    /// The clothing unlocks (kind 5) the installed DLC packages grant, from their `.unlock` files (Phase 5 CD): a content grant.
+    pub dlc_unlocks: Vec<String>,
     /// `cac_tattoo_category_order` `default` (field 0xFFDEC982A33E9230) in order: the pages of the tattoo categories.
     pub tattoo_categories: Vec<TattooCategory>,
     /// `cac_stamp_zone`: each zone's key (`tattooupper`, `tattoolower`...) and its `cac_camera`.
@@ -520,7 +522,7 @@ impl Catalog {
     }
 
     /// Slappy's rows of a page (82603480 with 825368A8, 82539188 and 826035F0): the slot's rows in catalog order that
-    /// are not DLC (no DLC is installed here: retail keeps a DLC row whose pack is installed, 825806C8, 82543300), not
+    /// are not of the other gender nor the worn-in copy (retail keeps a DLC row whose pack is installed, 825806C8, 82543300: `vita-bake cas` writes only the DLC rows whose files are on the card), not
     /// of the other gender, not the worn-in copy, and pass `keep` (the page's class and the unlock filters); one row per
     /// style ([`Catalog::one_per_style`]), in retail's brand order ([`Catalog::brand_order`]).
     pub fn shop_rows(&self, slot: Slot, gender: Gender, keep: impl Fn(&Record) -> bool) -> Vec<Item> {
@@ -528,7 +530,7 @@ impl Catalog {
         let rows: Vec<&Record> = self
             .records(slot)
             .iter()
-            .filter(|r| r.get(Field::DlcID) == EMPTY && r.get(Field::Gender) != other && keep(r) && !r.flag(Field::IsUsedInGame))
+            .filter(|r| r.get(Field::Gender) != other && keep(r) && !r.flag(Field::IsUsedInGame))
             .collect();
         self.brand_order(self.one_per_style(slot, rows))
     }
@@ -603,7 +605,7 @@ impl Catalog {
         }
         let hat = slot == Slot::Hat;
         for r in self.records(slot) {
-            if r.item == item || r.get(Field::Gender) != row.get(Field::Gender) || r.get(Field::DlcID) != EMPTY || r.flag(Field::IsUsedInGame) {
+            if r.item == item || r.get(Field::Gender) != row.get(Field::Gender) || r.flag(Field::IsUsedInGame) {
                 continue;
             }
             let theirs = if hat && r.get(Field::StyleSubcategory) == EMPTY { r.get(Field::MaterialVariantName) } else { r.get(Field::StyleSubcategory) };

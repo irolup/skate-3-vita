@@ -17,10 +17,31 @@ float3 graded(float3 c, float w) {
 	return lerp(n, f, w);
 }
 
-float4 main(float2 vUv : TEXCOORD0, float2 vLightmapUv : TEXCOORD1, float2 vFog : TEXCOORD2) : COLOR {
+#ifdef SHADOW
+// The skater's shadow on the baked light, retail's rule (`min(lightmap^2, visibility + floor)`, upstream
+// `RETAIL_WORLD_SHADOW_FLOOR`): what the bake already shades gets no darker. It fades out far along the light.
+uniform sampler2D castMap;
+float3 shadowed(float3 baked, float3 at) {
+	float cover = tex2D(castMap, at.xy).r * saturate(at.z * 4.0f) * saturate((12.0f - at.z) * 0.25f);
+	return min(baked, float3(1.05f, 1.09f, 1.13f) - cover);
+}
+#endif
+
+float4 main(
+	float2 vUv : TEXCOORD0,
+	float2 vLightmapUv : TEXCOORD1,
+	float2 vFog : TEXCOORD2
+#ifdef SHADOW
+	, float3 vCast : TEXCOORD3
+#endif
+) : COLOR {
 	float4 a = tex2D(albedo, vUv) * tint;
 	float3 lm = tex2D(lightmap, vLightmapUv).rgb;
-	float3 x = lm * lm * a.rgb * a.rgb * scale;
+	float3 baked = lm * lm;
+#ifdef SHADOW
+	baked = shadowed(baked, vCast);
+#endif
+	float3 x = baked * a.rgb * a.rgb * scale;
 	float3 t = saturate(1.0f - x);
 	float3 tm = max(x * 0.25f + 0.75f, 1.0f) - t * t;
 	float3 c = saturate(sqrt(max(tm * 0.5f, 0.0f)) * 1.41f);

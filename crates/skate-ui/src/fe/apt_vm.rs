@@ -179,7 +179,11 @@ pub const UPDATE_BUDGET: usize = 2_000_000;
 pub struct Vm {
     pub objects: Vec<Object>,
     free_objects: Vec<usize>,
-    functions: Vec<std::sync::Arc<Function>>,
+    functions: Vec<Option<std::sync::Arc<Function>>>,
+    /// skate_vita (Phase 5 C6, memory): function slots whose object the collector freed, reused by the next definition
+    /// (each screen open defined its classes' functions again and nothing released them: a reward summary kept 475 KB
+    /// of constant pools per open).
+    free_functions: Vec<usize>,
     /// skate_vita (performance): register banks of finished calls, reused (each call took a fresh 256-value bank, a
     /// large block on the Vita's allocator).
     banks: Vec<Vec<Value>>,
@@ -411,6 +415,12 @@ impl Vm {
         self.free_objects.clear();
         for (id, live) in marked.into_iter().enumerate() {
             if !live {
+                if let ObjectKind::Function(index) = self.objects[id].kind {
+                    if let Some(slot) = self.functions.get_mut(index).filter(|f| f.is_some()) {
+                        *slot = None;
+                        self.free_functions.push(index);
+                    }
+                }
                 self.objects[id] = Object {
                     kind: ObjectKind::Plain,
                     fields: BTreeMap::new(),
@@ -544,6 +554,11 @@ impl Vm {
             return Ok(value);
         }
         if matches!(&self.objects[object].kind, ObjectKind::Native(n) if n == "Math") {
+            // Math.random(): [0, 1) from the seeded script generator (endchallenge_small picks its title comment with
+            // it; without it the title read "undefined", laptop run 2026-11-07).
+            if method == "random" {
+                return Ok(Value::Number(self.next_random() as f64 / (u32::MAX as f64 + 1.0)));
+            }
             if let Some(value) = math(method, &args) {
                 return Ok(value);
             }
@@ -695,7 +710,7 @@ impl Vm {
         if self.depth >= 32 {
             return Err("APT call-depth limit".into());
         }
-        let f = std::sync::Arc::clone(self.functions.get(index).ok_or("Invalid APT function")?);
+        let f = std::sync::Arc::clone(self.functions.get(index).and_then(Option::as_ref).ok_or("Invalid APT function")?);
         let mut regs = self.bank();
         let mut reg = 1;
         let mut scope = Scope {
@@ -985,10 +1000,13 @@ impl Vm {
                         *stack.last_mut().unwrap() = v;
                     }
                 }
-                0x1d | 0x3c | 0xa6 => {
+                0x1d | 0x3c | 0x72 | 0xa6 => {
                     // 0xa6 (82E74028) pushes its string operand, then runs the
-                    // setVariable handler 82E6D248 (0x1d).
-                    let v = if op == 0xa6 {
+                    // setVariable handler 82E6D248 (0x1d); 0x72 (82E73C68) pushes 0, then the same (the Music Player
+                    // movie's `index = 0`).
+                    let v = if op == 0x72 {
+                        Value::Number(0.0)
+                    } else if op == 0xa6 {
                         Value::Text(
                             i.operand
                                 .as_str()
@@ -1004,6 +1022,16 @@ impl Vm {
                     } else {
                         self.set(scope.this, &k, v)?;
                         host.property_changed(self, scope.this, &k)?;
+                    }
+                }
+                // DefineLocal2 (0x41): declares a local without a value (undefined), keeping one already there; outside a
+                // function it declares the variable on `this` (the reward summary movie uses it; laptop race-results2).
+                0x41 => {
+                    let k = pop(&mut stack)?.text();
+                    if scope.local_definitions {
+                        scope.locals.entry(k).or_insert(Value::Undefined);
+                    } else if matches!(self.get(scope.this, &k), Value::Undefined) {
+                        self.set(scope.this, &k, Value::Undefined)?;
                     }
                 }
                 0x3a => {
@@ -1082,11 +1110,20 @@ impl Vm {
                     }
                 }
                 0x8e | 0x9b => {
-                    let index = self.functions.len();
-                    self.functions.push(std::sync::Arc::new(Function {
+                    let function = Some(std::sync::Arc::new(Function {
                         code: i.clone(),
                         constants: std::sync::Arc::clone(constants),
                     }));
+                    let index = match self.free_functions.pop() {
+                        Some(index) => {
+                            self.functions[index] = function;
+                            index
+                        }
+                        None => {
+                            self.functions.push(function);
+                            self.functions.len() - 1
+                        }
+                    };
                     let object = self.object(ObjectKind::Function(index));
                     let proto = self.object(ObjectKind::Plain);
                     self.set(object, "prototype", Value::Object(proto))?;
@@ -1215,6 +1252,15 @@ mod tests {
             Ok(Value::Undefined)
         }
     }
+    #[test]
+    fn math_random_is_a_unit_fraction() {
+        let mut vm = Vm::new();
+        let Value::Object(math) = vm.get(vm.global, "Math") else { panic!("no Math") };
+        for _ in 0..100 {
+            let Value::Number(x) = vm.call_method(math, "random", vec![], &mut Stub(vec![])).unwrap() else { panic!("not a number") };
+            assert!((0.0..1.0).contains(&x), "{x}");
+        }
+    }
     fn op(opcode: u8) -> Instruction {
         ins(opcode, serde_json::Value::Null)
     }
@@ -1248,6 +1294,12 @@ mod tests {
         (vm, host, r)
     }
 
+    #[test]
+    fn op_0x72_sets_the_named_variable_to_zero() {
+        // `index = 5; index = 0 (0x72); return index`.
+        let (_, _, r) = run(vec![text("index"), int(5), op(0x1d), text("index"), op(0x72), text("index"), op(0x1c)]);
+        assert_eq!(r, Ok(Value::Number(0.0)));
+    }
     #[test]
     fn trace_pops_and_reports() {
         let (_, host, r) = run(vec![int(7), text("hi"), op(0x26)]);

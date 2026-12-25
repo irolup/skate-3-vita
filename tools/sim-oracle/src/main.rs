@@ -21,6 +21,12 @@
 //! The candidate's arithmetic follows how this binary was built: default = fused
 //! multiply-add like the reference, `--features no-fma` = the Vita arithmetic.
 //! The reference dumps come from tools/sim-oracle/reference.sh.
+mod challenge;
+mod ots;
+mod contest;
+mod objects;
+mod race;
+mod tutorial;
 mod dump;
 #[cfg(feature = "heap-probe")]
 mod heap_probe;
@@ -57,6 +63,26 @@ fn main() -> ExitCode {
             MAP_PACK.set(pack).unwrap();
             mount_packs(Path::new(&args[2])).and_then(|root| run_live(&root, &args[5], &args[6]))
         }
+        Some("tutorial-facts") if args.len() == 4 && args[1] == "--packs" => tutorial::run_facts(Path::new(&args[2]), &args[3]),
+        Some("ftl") if (args.len() == 4 || args.len() == 5) && args[1] == "--packs" => {
+            contest::run(Path::new(&args[2]), &args[3], args.get(4).and_then(|t| t.parse().ok()).unwrap_or(30000))
+        }
+        Some("contest") if (args.len() == 4 || args.len() == 5) && args[1] == "--packs" => {
+            contest::run(Path::new(&args[2]), &args[3], args.get(4).and_then(|t| t.parse().ok()).unwrap_or(30000))
+        }
+        Some("objects") if args.len() == 4 && args[1] == "--packs" => objects::run(Path::new(&args[2]), &args[3]),
+        Some("race") if (args.len() == 4 || args.len() == 5) && args[1] == "--packs" => {
+            race::run(Path::new(&args[2]), &args[3], args.get(4).and_then(|t| t.parse().ok()).unwrap_or(9000))
+        }
+        Some("tutorial") if (args.len() == 4 || args.len() == 5) && args[1] == "--packs" => {
+            tutorial::run(Path::new(&args[2]), &args[3], args.get(4).and_then(|t| t.parse().ok()).unwrap_or(3600))
+        }
+        Some("ots") if (args.len() == 4 || args.len() == 5) && args[1] == "--packs" => {
+            ots::run(Path::new(&args[2]), &args[3], args.get(4).and_then(|t| t.parse().ok()).unwrap_or(3600), std::env::var_os("OTS_KILL").is_some())
+        }
+        Some("challenge") if (args.len() == 4 || args.len() == 5) && args[1] == "--packs" => {
+            challenge::run(Path::new(&args[2]), &args[3], args.get(4).and_then(|t| t.parse().ok()).unwrap_or(1800))
+        }
         #[cfg(feature = "heap-probe")]
         Some("heap-probe-ui") if args.len() == 3 && args[1] == "--packs" => heap_probe::run_ui(Path::new(&args[2])),
         #[cfg(feature = "heap-probe")]
@@ -81,7 +107,7 @@ fn main() -> ExitCode {
             check_assets(Path::new(&args[1]), args.get(2).map(PathBuf::from))
         }
         _ => Err("usage: sim-oracle scenarios OUT | run ASSETS SCENARIOS OUT | \
-                  run-live ASSETS SCENARIOS OUT | run-live --packs DIR [--map NAME] SCENARIOS OUT | \
+                  run-live ASSETS SCENARIOS OUT | run-live --packs DIR [--map NAME] SCENARIOS OUT | challenge --packs DIR ID [TICKS] | \
                   compare REF CAND [--exact | --tolerance CM] | states DUMPS | \
                   check-assets ASSETS [MAPS]"
             .into()),
@@ -1022,7 +1048,7 @@ fn audio_render(assets: &str, sound_pak: &str, scenario: &str, out: &str) -> Res
         let started = std::time::Instant::now();
         native.frame(&library, game_audio::native::FrameInput {
             props: &mut Vec::new(),
-            riding: &riding, steps, listener, cuts: (session.presentation_cuts(), 0), overstep: 0.0, game_dt: dt, real_dt: dt, silenced: false, frontend: &[], teleport: None, map: audio_map.as_deref().map(|m| (m, 1)),
+            riding: &riding, steps, listener, cuts: (session.presentation_cuts(), 0), overstep: 0.0, game_dt: dt, real_dt: dt, silenced: false, frontend: &[], teleport: None, bloom: 0.0, map: audio_map.as_deref().map(|m| (m, 1)),
         });
         host_us += started.elapsed().as_micros();
         let started = std::time::Instant::now();

@@ -68,6 +68,48 @@ fn tile_of(p: f32) -> i32 {
     (p / TILE).floor() as i32
 }
 
+/// The baked texture table's order: (source, texture index, alpha) by material key (source, albedo, lightmap), each
+/// texture once. Its position is the texture's id in the district pack.
+fn order_of(mut keys: Vec<Key>) -> Vec<(usize, u32, bool)> {
+    let mut wanted = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    keys.sort_by_key(|k| (k.source, k.albedo, k.lightmap, k.cutoff, k.color));
+    for k in keys {
+        for (index, alpha) in [(k.albedo, k.cutoff.is_some()), (k.lightmap, false)] {
+            if index != 0 && seen.insert((k.source, index, alpha)) {
+                wanted.push((k.source, index, alpha));
+            }
+        }
+    }
+    wanted
+}
+
+/// The district pack's texture ids by retail texture name (`0x<id>`; the albedo and alpha-tested copies of one texture
+/// both listed), as [`bake`] numbers them, without baking: (name, id, width, height).
+pub fn texture_ids(map: &SkateMap, props: Option<&SkateMap>) -> Vec<(String, u32, u32, u32)> {
+    let sources: Vec<&SkateMap> = std::iter::once(map).chain(props).collect();
+    let mut keys = std::collections::HashSet::new();
+    for (s, src) in sources.iter().enumerate() {
+        for tri in src.geometry.indices.chunks_exact(3) {
+            let material = &src.materials[src.geometry.vertices[tri[0] as usize].material as usize - 1];
+            if material.retail_definition.as_deref().and_then(crate::map::family).is_some_and(|(_, f)| f == 14 || (30..=33).contains(&f)) {
+                continue;
+            }
+            let cutoff = match material.alpha_mode {
+                0 => None,
+                1 => Some(material.alpha_cutoff),
+                _ => Some(0.5),
+            };
+            let color = [material.color[0], material.color[1], material.color[2], 1.0];
+            keys.insert(Key { source: s, albedo: material.textures[0], lightmap: material.textures[1], cutoff: cutoff.map(f32::to_bits), color: color.map(f32::to_bits) });
+        }
+    }
+    order_of(keys.into_iter().collect()).into_iter().enumerate().map(|(i, (s, index, _))| {
+        let t = &sources[s].textures[index as usize - 1];
+        (t.name.clone(), i as u32, t.width, t.height)
+    }).collect()
+}
+
 pub fn bake(map: &SkateMap, props: Option<&SkateMap>) -> Result<Baked, String> {
     let sources: Vec<&SkateMap> = std::iter::once(map).chain(props).collect();
     let mut stats = Stats::default();
@@ -114,19 +156,7 @@ pub fn bake(map: &SkateMap, props: Option<&SkateMap>) -> Result<Baked, String> {
     }
 
     // 2. The textures that are used, baked in parallel (alpha materials keep their alpha).
-    let mut wanted: Vec<(usize, u32, bool)> = Vec::new();
-    {
-        let mut seen = std::collections::HashSet::new();
-        let mut keys: Vec<&Key> = tiles.values().flat_map(|t| t.keys()).collect();
-        keys.sort_by_key(|k| (k.source, k.albedo, k.lightmap));
-        for k in keys {
-            for (index, alpha) in [(k.albedo, k.cutoff.is_some()), (k.lightmap, false)] {
-                if index != 0 && seen.insert((k.source, index, alpha)) {
-                    wanted.push((k.source, index, alpha));
-                }
-            }
-        }
-    }
+    let wanted = order_of(tiles.values().flat_map(|t| t.keys()).copied().collect());
     let baked: Vec<std::sync::Mutex<Option<Result<Texture, String>>>> = wanted.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());

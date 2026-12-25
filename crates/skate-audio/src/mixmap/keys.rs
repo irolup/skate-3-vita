@@ -34,6 +34,8 @@ pub const NIS: u32 = obj(0, 6, 0);
 pub const PAUSE: u32 = obj(0, 7, 0);
 pub const MENU: u32 = obj(0, 13, 0);
 pub const SPEECH: u32 = obj(0, 8, 0);
+/// `SFXObj_Bloom` (input 0: the bloom to white or the screen fade).
+pub const BLOOM: u32 = obj(0, 9, 0);
 pub const VU: u32 = obj(0, 10, 0);
 pub const CHALLENGE: u32 = obj(0, 11, 0);
 pub const HOM: u32 = obj(0, 12, 0);

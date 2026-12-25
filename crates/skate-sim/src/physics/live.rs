@@ -23,6 +23,9 @@ pub struct Session {
     controls: PlayerControls,
     camera: crate::camera::CameraRuntime,
     input: crate::input::ControllerInput,
+    /// The real pad for the session marker (Phase 5 C11, device 28 Nov): a pin zeroes the gameplay pad, but retail's marker
+    /// (the TeleportManager) reads the pad on its own; Sessioning pins the player while it asks for a marker.
+    marker_input: crate::input::ControllerInput,
     profile: serde_json::Value,
     ticks: u64,
     error: Option<String>,
@@ -56,6 +59,17 @@ pub struct Session {
     career: Option<crate::career_stats::CareerStatsTracker>,
     /// skate_vita: the Object Dropper (made when it first opens; its scene stays with the world).
     pub(crate) dropper: Option<crate::object_dropper::world::Dropper>,
+    /// skate_vita (CS): the running challenge's setup the session made (`Director::world_setup`'s key) and its movable
+    /// objects: (GUID, scene id).
+    film_setup: Option<((String, usize), Vec<(u64, u32)>)>,
+    /// The objects under the player, while a challenge asks (DMOs.IsOverDMO, DidAchievement).
+    contextual: crate::challenges::contextual::Contextual,
+    /// The director's restart count when the film's objects were last placed.
+    film_restarts: u32,
+    /// A run's teleport the skater could not take yet (another was in flight): tried again every tick.
+    run_teleport: Option<([[f32; 4]; 4], bool)>,
+    /// A running film's catalogue filter (ObjectDropper.SetCatalogFilter: catalogue ids), cleared when it ends.
+    dropper_filter: Option<Vec<String>>,
     /// The "All objects" setting (ours): the catalogue lists every item anywhere.
     dropper_all: bool,
     /// The "Free camera" setting (ours): the open world's dropper camera follows the cursor instead of standing still.
@@ -64,6 +78,25 @@ pub struct Session {
     dropper_measure: bool,
     /// The editor asked for, waiting for the skater to stop: ticks waited.
     dropper_pending: Option<u32>,
+    /// Where the skater stood when the editor opened (a teleport matrix): leaving the editor returns there.
+    editor_return: Option<[[f32; 4]; 4]>,
+    /// skate_vita (Phase 5 C4): the challenge host slot (armed volumes, the per-tick facts).
+    challenges: crate::challenges::ChallengeSlot,
+    /// Phase 5 C7: discovery, sign-up and the own the spot run (None until a host installs one).
+    director: Option<crate::challenges::director::Director>,
+    /// A challenge pins the player (retail AI.PinAI / cMsgPinPlayer): the pad drives nothing and the force-brake bit is
+    /// set (upstream `input.rs` `player_pinned`, `GamePhysics::set_pinned`).
+    pinned: bool,
+    /// A lesson holds the skater (force brake) with the pad left to its restriction mask.
+    held: bool,
+    /// A presentation's PauseSim holds the world: the tick runs the challenge slot and the director only.
+    world_paused: bool,
+    /// The presentation's session marker blocks (set, use), kept for a marker made later.
+    marker_blocks: (bool, bool),
+    /// A presentation's DisableObjectDropper: the editor may not open.
+    dropper_blocked: bool,
+    /// A presentation's SetSimRate: the timestep requested every tick while set (upstream posts it each frame).
+    sim_rate: Option<f32>,
 }
 
 /// A placed prop streamed in, as the renderer draws it: its template range in the props
@@ -202,6 +235,7 @@ impl Session {
             controls,
             camera,
             input: crate::input::ControllerInput::default(),
+            marker_input: crate::input::ControllerInput::default(),
             profile: serde_json::json!({}),
             ticks: 0,
             error: None,
@@ -218,10 +252,23 @@ impl Session {
             living: None,
             career: None,
             dropper: None,
+            film_setup: None,
+            contextual: Default::default(),
+            film_restarts: 0,
+            run_teleport: None,
+            dropper_filter: None,
             dropper_all: false,
             dropper_free_camera: false,
             dropper_measure: false,
             dropper_pending: None,
+            editor_return: None,
+            challenges: Default::default(),
+            director: None,
+            pinned: false, held: false,
+            world_paused: false,
+            marker_blocks: (false, false),
+            dropper_blocked: false,
+            sim_rate: None,
             markers: None,
             asset_root: asset_root.to_path_buf(),
         };
@@ -256,6 +303,13 @@ impl Session {
             living.npcs.scores = crate::living_world::npc_skaters::NpcScoreClips(crate::graph_host::motion::stock_score_clips(&self.graphs.motion.source));
         }
         self.living.is_some()
+    }
+    /// Phase 5 C11d: the save skater slots (1..4) whose teammate may join the free-roam pool and be called
+    /// (`SkaterWorld::eligible`); applied to the loaded district, so the game sets it again after each world load.
+    pub fn set_teammate_slots(&mut self, slots: &std::collections::BTreeSet<u32>) {
+        if let Some(skaters) = self.living.as_mut().and_then(|l| l.population.skaters.as_mut()) {
+            skaters.filled_slots.clone_from(slots);
+        }
     }
     /// Changes the living world's settings (the menu); in effect from the next tick.
     pub fn set_living_settings(&mut self, settings: crate::living_world::LivingWorldSettings) {
@@ -321,6 +375,10 @@ impl Session {
     pub fn called_serials(&self) -> Vec<u32> {
         self.living.as_ref().map_or_else(Vec::new, |l| l.population.world.companions().iter().filter_map(|c| c.serial).collect())
     }
+    /// The actors with a follow indicator (a follow the leader's leader): the trail is drawn over them.
+    pub fn follow_serials(&self) -> Vec<u32> {
+        self.director.as_ref().map_or_else(Vec::new, |d| d.follow_serials())
+    }
     /// The called skaters' character keys, oldest first.
     pub fn called_skaters(&self) -> Vec<String> {
         self.living.as_ref().map_or_else(Vec::new, |l| l.population.world.companions().iter().map(|c| c.key.clone()).collect())
@@ -353,6 +411,9 @@ impl Session {
         }
         let (at, _) = self.board();
         let yaw = self.camera_yaw();
+        // The skater faces where the camera looks (the camera yaw is the heading turned half a circle).
+        let (s, c) = (yaw + std::f32::consts::PI).sin_cos();
+        self.editor_return = Some([[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [at[0], at[1], at[2], 1.0]]);
         // Edit Park (FE 0x35) in a skate.Park, the phone's Object Dropper (FE 0x37) in the open world.
         let variant = if self.physics.is_park() { crate::object_dropper::Variant::Park } else { crate::object_dropper::Variant::World };
         let listing = self.dropper_listing(self.dropper_all).unwrap_or_default();
@@ -399,6 +460,12 @@ impl Session {
         self.dropper_measure = on;
     }
 
+    /// The camera graph's `IsCameraTypeActive` value: 0 Low, 1 High (retail settings +0xBC). A session starts on the
+    /// reference's new-profile Low.
+    pub fn set_camera_type(&mut self, value: u32) {
+        self.camera.set_camera_type(value);
+    }
+
     /// The "All objects" setting: the catalogue lists every item anywhere (taken at the next opening).
     pub fn set_dropper_all(&mut self, all: bool) {
         self.dropper_all = all;
@@ -435,7 +502,7 @@ impl Session {
     /// The phone's Object Dropper row: the editor opens once the skater has stopped (`8270A5F0`; the skater brakes
     /// meanwhile).
     pub fn request_editor(&mut self) {
-        if !self.editor_open() && self.dropper_pending.is_none() {
+        if !self.editor_open() && self.dropper_pending.is_none() && !self.dropper_blocked {
             self.dropper_pending = Some(0);
         }
     }
@@ -453,7 +520,19 @@ impl Session {
         if let Some(dropper) = &mut self.dropper {
             dropper.close(&mut self.physics, &self.asset_root);
         }
-        self.to_spawner();
+        self.leave_editor();
+    }
+
+    /// Leaving the editor puts the skater back where the editor opened (a loaded park goes to the spawner).
+    fn leave_editor(&mut self) {
+        match self.editor_return.take() {
+            Some(pose) => {
+                if let Err(error) = self.skater.travel_to(pose) {
+                    tracing::warn!("SKATE_DROPPER: back to where the editor opened: {error}");
+                }
+            }
+            None => self.to_spawner(),
+        }
     }
 
     /// Closing the park editor puts the skater at the park's spawner (retail `825CB440`); the open world's dropper
@@ -492,6 +571,37 @@ impl Session {
         }
         let props = self.physics.reset_moved_props();
         tracing::info!("SKATE_DROPPER: reset all, {} props back", props.len());
+        // During a film the park goes back to the film's layout and its objects (the reset undid both). NOT RETAIL
+        // YET: whether retail offers Reset All Props during a film is not traced.
+        if self.film_setup.take().is_some() {
+            self.relay_film_setup("reset all");
+        }
+    }
+
+    /// The street sweeper code (82510850): every moved object back to its place; a player's drops stay.
+    pub fn reset_moved_objects(&mut self) {
+        let props = self.physics.reset_moved_props();
+        tracing::info!("CHEAT street sweeper: {} props back", props.len());
+        // A film's objects go back to where the film puts them.
+        if self.film_setup.take().is_some() {
+            self.relay_film_setup("street sweeper");
+        }
+    }
+
+    /// The running film's layout laid again and its objects put back where the film puts them (Restart Challenge,
+    /// Reset All Props during a film).
+    fn relay_film_setup(&mut self, why: &str) {
+        let Some(setup) = self.director.as_ref().and_then(|d| d.world_setup()) else { return };
+        if let Some(d) = self.dropper.as_mut() {
+            d.remove_challenge_props(&mut self.physics, &self.asset_root);
+        }
+        let mut log = Vec::new();
+        self.lay_film_setup(setup, &mut log);
+        if let Some(d) = self.director.as_mut() {
+            for line in log {
+                d.log_error(format!("{line} ({why})"));
+            }
+        }
     }
 
     /// The catalogue's choice: an item id of `dropper_catalog()`.
@@ -503,6 +613,9 @@ impl Session {
     /// the DMO banks it loads; `all` (the "All objects" setting) everything anywhere.
     pub fn dropper_listing(&self, all: bool) -> Option<Vec<(String, Vec<(String, Vec<String>)>)>> {
         let catalog = self.dropper.as_ref()?.catalog();
+        if let Some(ids) = &self.dropper_filter {
+            return Some(catalog.listing_of(ids));
+        }
         Some(catalog.listing(self.physics.is_park(), self.map_name.as_deref().unwrap_or_default(), all))
     }
 
@@ -586,8 +699,17 @@ impl Session {
             .unwrap_or(0.0)
     }
 
+    /// The serial of the skater a challenge's camera follows, and its black overlay's alpha.
+    pub fn challenge_staging(&self) -> (Option<u32>, f32) {
+        let staging = self.director.as_ref().map_or_else(Default::default, |d| d.staging());
+        (staging.watch.map(|id| id.serial), staging.fade)
+    }
+
     pub fn set_session_markers(&mut self, on: bool) -> Result<(), String> {
         self.markers = if on { Some(crate::session_marker::SessionMarker::new(&self.asset_root)?) } else { None };
+        if let Some(m) = self.markers.as_mut() {
+            m.blocks = self.marker_blocks;
+        }
         Ok(())
     }
     /// What the marker overlay shows.
@@ -604,6 +726,17 @@ impl Session {
     pub fn window_stats(&self) -> Option<(u32, f32, f32, usize)> {
         self.physics.window_stats()
     }
+    /// An anywhere photo runs: the phone's third row places the photographer.
+    pub fn photographer_armed(&self) -> bool {
+        self.director.as_ref().is_some_and(|d| d.photographer_armed())
+    }
+
+    /// The phone's Place Photographer: at the player's root (retail 826682B0).
+    pub fn place_photographer(&mut self) -> bool {
+        let at = self.skater.animated_skeleton.roots.animation_to_world;
+        self.director.as_mut().is_some_and(|d| d.place_photographer(&at))
+    }
+
     pub fn marker_view(&self) -> crate::session_marker::MarkerView {
         self.markers.as_ref().map_or_else(Default::default, |m| m.view)
     }
@@ -621,6 +754,443 @@ impl Session {
     /// Decoded stock animation bytes after the last trim.
     pub fn animation_bytes(&self) -> usize {
         self.animation_bytes
+    }
+
+    /// The challenge slot and the director after the living world (upstream's challenge systems run after the physics
+    /// set). Also run alone while a presentation's PauseSim holds the world (the director and its presenter keep going).
+    /// CS: the running film's world (a film of the career start chain): its park layout laid once, its mission hull's
+    /// movable objects placed while it runs and taken away after. Follows the director's last tick.
+    fn follow_film_setup(&mut self) {
+        let want = self.director.as_ref().and_then(|d| d.world_setup_key());
+        let restarts = self.director.as_ref().map_or(0, |d| d.restarts());
+        if self.film_setup.as_ref().map(|((id, round), _)| (id.as_str(), *round)) == want {
+            // Restart Challenge: the film's objects go back where the film put them (the owner's report; NOT RETAIL
+            // YET: retail's restart path for the hull's DMOs is not traced).
+            if restarts != self.film_restarts {
+                self.film_restarts = restarts;
+                self.relay_film_setup("restart");
+            }
+            return;
+        }
+        self.film_restarts = restarts;
+        if self.film_setup.take().is_some() {
+            if let Some(d) = self.dropper.as_mut() {
+                d.remove_challenge_props(&mut self.physics, &self.asset_root);
+            }
+            self.clear_dropper_requests();
+        }
+        let Some(setup) = self.director.as_ref().and_then(|d| d.world_setup()) else { return };
+        let mut log = Vec::new();
+        self.lay_film_setup(setup, &mut log);
+        if let Some(d) = self.director.as_mut() {
+            for line in log {
+                d.log_error(line);
+            }
+        }
+    }
+
+    fn lay_film_setup(&mut self, setup: crate::challenges::director::WorldSetup, log: &mut Vec<String>) {
+        let id = setup.key.0.clone();
+        // A park layout needs a skate.Park; a challenge's own objects (a Hall of Meat's) stand in any world.
+        if setup.park_layout.is_some() && !self.physics.is_park() {
+            log.push(format!("film setup {id}: not in a skate.Park"));
+            self.film_setup = Some((setup.key, Vec::new()));
+            return;
+        }
+        if self.dropper.is_none() {
+            match crate::object_dropper::world::Dropper::load(&self.asset_root, &self.physics, self.map_name.as_deref()) {
+                Ok(d) => self.dropper = Some(d),
+                Err(e) => log.push(format!("film setup {id}: no dropper: {e}")),
+            }
+        }
+        let Some(dropper) = self.dropper.as_mut() else {
+            self.film_setup = Some((setup.key, Vec::new()));
+            return;
+        };
+        // The layout the film runs under (retail's career park is that layout; ours lays it over the park being skated,
+        // as New Park does, and the skater stays where the film puts them). Laid every time: a park with the layout's
+        // origin may have been reset or edited since (a reset made a second sign-up skip it and start on the floor).
+        if let Some(layout) = &setup.park_layout {
+            let path = self.asset_root.join(crate::object_dropper::world::PARKS).join(format!("{layout}.park"));
+            match skate_data::vfs::read(&path).map_err(|e| e.to_string()).and_then(|b| crate::park_file::ParkFile::parse(&b).map(|f| (b, f))) {
+                Ok((bytes, _)) => match dropper.load_park(&bytes, self.map_name.as_deref(), &mut self.physics, &self.asset_root) {
+                    Ok((kept, dropped, refused)) => log.push(format!("film setup {id}: {layout}: {kept} kept, {dropped} dropped, {refused} refused")),
+                    Err(e) => log.push(format!("film setup {id}: {layout}: {e}")),
+                },
+                Err(e) => log.push(format!("film setup {id}: {layout}: {e}")),
+            }
+        }
+        // The hulls' scenery, then their movable objects where the hulls put them.
+        let scenery = dropper.place_challenge_scenery(&setup.scenery, &mut self.physics, &self.asset_root);
+        let props: Vec<(String, glam::Vec3, glam::Quat)> = setup
+            .dmos
+            .iter()
+            .map(|d| {
+                let m = d.matrix;
+                let basis = glam::Mat3::from_cols(glam::Vec3::new(m[0][0], m[0][1], m[0][2]), glam::Vec3::new(m[1][0], m[1][1], m[1][2]), glam::Vec3::new(m[2][0], m[2][1], m[2][2]));
+                (format!("{:016X}", d.template), glam::Vec3::new(m[3][0], m[3][1], m[3][2]), glam::Quat::from_mat3(&basis).normalize())
+            })
+            .collect();
+        let ids = dropper.place_challenge_props(&props, &mut self.physics, &self.asset_root);
+        let objects: Vec<(u64, u32)> = setup.dmos.iter().zip(ids).filter_map(|(d, id)| Some((d.guid, id?))).collect();
+        log.push(format!("film setup {id} round {}: {} of {} objects and {scenery} of {} sceneries placed", setup.key.1, objects.len(), setup.dmos.len(), setup.scenery.len()));
+        self.film_setup = Some((setup.key, objects));
+    }
+
+    /// A running film's Object Dropper requests (SetCatalogFilter, SetCachedOrientation) applied to the dropper.
+    fn follow_dropper_requests(&mut self) {
+        use skate_core::challenges::api::FlowCommand;
+        let Some(director) = self.director.as_mut() else { return };
+        let requests = director.take_dropper_requests();
+        if requests.is_empty() {
+            return;
+        }
+        // The film's start locator or the lesson's locators, and the lesson's volumes: what the requests name.
+        let (volumes, locators) = director.lesson_world();
+        let basis = |m: &[[f32; 4]; 4]| glam::Quat::from_mat3(&glam::Mat3::from_cols(glam::Vec3::new(m[0][0], m[0][1], m[0][2]), glam::Vec3::new(m[1][0], m[1][1], m[1][2]), glam::Vec3::new(m[2][0], m[2][1], m[2][2]))).normalize();
+        let volume_of = |id: u64| volumes.iter().find(|v| v.id == id).map(|v| v.shape);
+        let mut log = Vec::new();
+        for request in requests {
+            match request {
+                FlowCommand::CatalogFilter(ids) => {
+                    // A script's model id names its item (a terrain piece's model is its item's with another class).
+                    let ids: Vec<String> = ids
+                        .iter()
+                        .map(|&id| self.dropper.as_ref().and_then(|d| d.catalog().item_for_model(id)).map_or_else(|| format!("{id:016X}"), |i| i.id.clone()))
+                        .collect();
+                    if self.dropper_filter.as_ref() != Some(&ids) {
+                        self.dropper_filter = Some(ids);
+                        let listing = self.dropper_listing(self.dropper_all).unwrap_or_default();
+                        if let Some(d) = self.dropper.as_mut() {
+                            d.set_listing(listing);
+                        }
+                    }
+                }
+                // The locator the script names; its turn (the axes as columns, as the film's objects are placed).
+                FlowCommand::CachedOrientation(name) => {
+                    let rotation = locators.iter().find(|(n, _)| *n == name).map(|(_, m)| basis(m));
+                    if let Some(d) = self.dropper.as_mut() {
+                        d.set_cached_rotation(rotation);
+                    }
+                }
+                FlowCommand::Spawn { id, model, locator } => {
+                    let Some((_, m)) = locators.iter().find(|(n, _)| *n == locator) else {
+                        log.push(format!("lesson spawn {locator}: no such locator"));
+                        continue;
+                    };
+                    let at = glam::Vec3::new(m[3][0], m[3][1], m[3][2]);
+                    if !self.dropper.as_mut().is_some_and(|d| d.spawn_piece(id, model, at, basis(m), &mut self.physics, &self.asset_root)) {
+                        log.push(format!("lesson spawn {locator}: model {model:016X} not spawned"));
+                    }
+                }
+                FlowCommand::LockPiece { id, lock } => {
+                    if let Some(d) = self.dropper.as_mut() {
+                        d.lock_pieces(&[id], lock);
+                    }
+                }
+                FlowCommand::LockVolume { volume, lock } => match (volume_of(volume), self.dropper.as_mut()) {
+                    (Some(shape), Some(d)) => d.lock_where(lock, &|p| shape.contains_point(p.to_array())),
+                    _ => log.push(format!("lesson lock {volume:016X}: no such volume")),
+                },
+                FlowCommand::UnlockAll => {
+                    if let Some(d) = self.dropper.as_mut() {
+                        d.unlock_all();
+                    }
+                }
+                FlowCommand::Cull { volume } => match (volume_of(volume), self.dropper.as_mut()) {
+                    (Some(shape), Some(d)) => d.cull_where(&|p| shape.contains_point(p.to_array()), &mut self.physics, &self.asset_root),
+                    _ => log.push(format!("lesson cull {volume:016X}: no such volume")),
+                },
+                FlowCommand::ClearProps { volume } => match (volume_of(volume), self.dropper.as_mut()) {
+                    (Some(shape), Some(d)) => d.cull_props_where(&|p| shape.contains_point(p.to_array()), &mut self.physics, &self.asset_root),
+                    _ => log.push(format!("lesson clear props {volume:016X}: no such volume")),
+                },
+                _ => {}
+            }
+        }
+        if let Some(d) = self.director.as_mut() {
+            for line in log {
+                d.log_error(line);
+            }
+        }
+    }
+
+    /// A film ended: the catalogue lists everything again and new items start unturned.
+    fn clear_dropper_requests(&mut self) {
+        self.dropper_blocked = false;
+        if let Some(d) = self.director.as_mut() {
+            d.forget_dropper_filter();
+        }
+        if let Some(d) = self.dropper.as_mut() {
+            d.set_filter(None);
+        }
+        let filtered = self.dropper_filter.take().is_some();
+        let listing = filtered.then(|| self.dropper_listing(self.dropper_all).unwrap_or_default());
+        if let Some(d) = self.dropper.as_mut() {
+            d.set_cached_rotation(None);
+            if let Some(listing) = listing {
+                d.set_listing(listing);
+            }
+        }
+    }
+
+    /// The off-board edge distance the mount graph reads (`DistToEdge`; 1e10: no edge).
+    #[cfg(test)]
+    pub(crate) fn edge_distance(&self) -> f32 {
+        self.skater.player_input.physical.off_board.distance_116
+    }
+
+    /// Diagnostics (sim-oracle): the deck's middle.
+    pub fn deck_position(&self) -> [f32; 3] {
+        let deck = self.physics.board.bodies()[6].rates.position;
+        [deck.x, deck.y, deck.z]
+    }
+
+    /// Diagnostics (sim-oracle): the EEntityTypes under `point`, the ground height there, and the challenge's objects.
+    pub fn objects_below(&self, point: [f32; 3]) -> (Vec<u32>, Option<f32>, usize) {
+        let mut seen = Vec::new();
+        if let Some(props) = self.physics.prop_dynamics() {
+            props.types_below(point, &mut seen);
+        }
+        (seen.into_iter().map(|s| s.1).collect(), self.physics.ground_below(point[0], point[2], point[1]), self.film_setup.as_ref().map_or(0, |f| f.1.len()))
+    }
+
+    /// The heights of the static ground and of the props' collision under a point (measuring).
+    pub fn ground_heights(&self, x: f32, z: f32, from: f32) -> (Option<f32>, Option<f32>) {
+        let (start, end) = ([x, from, z, 0.0], [x, from - 3.0, z, 0.0]);
+        let line = |world: &skate_core::physics::board_world::BoardWorld| crate::camera::world_query::line(world, start, end, 0.0).ok().filter(|h| h.hit != 0).map(|h| from - 3.0 * h.fraction);
+        (line(&self.physics.world), self.physics.prop_layer.as_ref().and_then(|l| line(l.world())))
+    }
+
+    /// The step onto each prop of the world near `centres` (measuring, `sim-oracle objects`): from 6 m out towards the
+    /// object along its four sides, the first place its collision is met: (direction, step above the static ground,
+    /// rise over the next 10 cm, the ground's own height there, where).
+    pub fn object_lips(&self, centre: [f32; 3], axis: [f32; 2]) -> Vec<([f32; 2], f32, f32, f32, [f32; 2])> {
+        let Some(layer) = self.physics.prop_layer.as_ref() else { return Vec::new() };
+        let mut found = Vec::new();
+        // From the middle of the object's box, not its origin (a wedge's is at a corner).
+        let boxes = self.physics.prop_dynamics().map(|p| p.obstacle_boxes()).unwrap_or_default();
+        let near = |id: u32| self.physics.prop_dynamics().and_then(|p| p.origin_of(id)).map_or(f32::MAX, |o| (o.x - centre[0]).abs() + (o.y - centre[1]).abs() + (o.z - centre[2]).abs());
+        let centre = boxes.iter().min_by(|a, b| near(a.0).total_cmp(&near(b.0))).filter(|b| near(b.0) < 0.2).map_or(centre, |b| [b.1.x, b.1.y, b.1.z]);
+        let line = |world: &skate_core::physics::board_world::BoardWorld, x: f32, z: f32| {
+            let (start, end) = ([x, centre[1] + 4.0, z, 0.0], [x, centre[1] - 3.0, z, 0.0]);
+            crate::camera::world_query::line(world, start, end, 0.0).ok().filter(|h| h.hit != 0).map(|h| centre[1] + 4.0 - 7.0 * h.fraction)
+        };
+        for d in [axis, [-axis[0], -axis[1]], [axis[1], -axis[0]], [-axis[1], axis[0]]] {
+            for i in 0..600 {
+                let r = 6.0 - i as f32 * 0.01;
+                let at = |r: f32| (centre[0] + d[0] * r, centre[2] + d[1] * r);
+                let (x, z) = at(r);
+                let Some(top) = line(layer.world(), x, z) else { continue };
+                let ground = line(&self.physics.world, x, z).unwrap_or(f32::NAN);
+                let (nx, nz) = at(r - 0.1);
+                let next = line(layer.world(), nx, nz).unwrap_or(f32::NAN);
+                if ground > top {
+                    continue;
+                }
+                found.push((d, top - ground, next - top, ground, [x, z]));
+                break;
+            }
+        }
+        found
+    }
+
+    /// The running challenge's objects for its DMOs.* calls: their positions, the ones under the player, and whether the
+    /// player holds a movable object.
+    fn see_film_objects(&mut self) {
+        let sight = &mut self.challenges.facts.dmos;
+        sight.positions.clear();
+        sight.over.clear();
+        sight.last_air.clear();
+        sight.grabbing = self.physics.prop_carry.held().is_some();
+        // A skate.Park piece's rail (Grind.IsGrindingGUID): the static grind world has no ids for it; the piece's
+        // catalogue item does (film_skpk_univ_01 grinds the square rail, type signature 2C70170700030023).
+        if self.challenges.facts.grind_rail.is_none() && (400..=405).contains(&self.challenges.facts.state_id) {
+            let owner = self.skater.player_input.grind.rail_owner.filter(|o| o & (crate::grind_world::props::PIECE_OWNER_TAG | crate::grind_world::props::PROP_OWNER_TAG) == crate::grind_world::props::PIECE_OWNER_TAG);
+            if let (Some(owner), Some(dropper)) = (owner, self.dropper.as_mut()) {
+                let (piece, rail) = (((owner >> 16) & 0xFFFF_FFFF) as u32, (owner & 0xFFFF) as usize);
+                self.challenges.facts.grind_rail = dropper.piece_rail_guids(piece, rail, &self.asset_root);
+            }
+        }
+        let sight = &mut self.challenges.facts.dmos;
+        // The Object Dropper for ObjectDropper.* and the lessons' Terrain.* calls.
+        sight.dropper = self.dropper.as_ref().map(|d| d.lesson_sight()).unwrap_or_default();
+        // DMOs.IsOnDMO: a rail of a dropped item or park piece being ground (a lesson's rail is a dropped item).
+        sight.on = self.skater.player_input.grind.rail_owner.filter(|o| {
+            (400..=405).contains(&self.challenges.facts.state_id) && o & (crate::grind_world::props::PIECE_OWNER_TAG | crate::grind_world::props::PROP_OWNER_TAG) != 0
+        }).map(|_| 35);
+        // The objects under the player (retail's list at +0x36EC, every prop of the world that has a type): from the deck
+        // on the board, from the player on foot.
+        if self.director.as_ref().is_some_and(|d| d.watches_objects()) {
+            let state = self.challenges.facts.state_id;
+            let in_air = (200..=202).contains(&state);
+            let deck = self.physics.board.bodies()[6].rates.position;
+            let from = if state < 700 && state != 300 { [deck.x, deck.y, deck.z] } else { self.challenges.facts.points[0] };
+            self.contextual.now.clear();
+            let mut grinding = None;
+            if let Some(props) = self.physics.prop_dynamics() {
+                props.types_below(from, &mut self.contextual.now);
+                grinding = self.skater.player_input.grind.rail_owner.filter(|_| (400..=405).contains(&state))
+                    .and_then(crate::grind_world::props::prop_of_owner).and_then(|id| Some((id, props.entity_of(id)?)));
+            }
+            self.contextual.step(self.challenges.facts.tick, in_air, grinding);
+            if in_air {
+                sight.over.extend(self.contextual.now.iter().map(|&(_, entity)| entity));
+            }
+            sight.last_air.extend_from_slice(&self.contextual.last_air);
+        } else {
+            self.contextual.clear();
+        }
+        let (Some((_, objects)), Some(dropper)) = (self.film_setup.as_ref(), self.dropper.as_ref()) else { return };
+        for &(guid, id) in objects {
+            // A deleted object stays watched, outside every volume (its tester still answers).
+            let Some(at) = dropper.challenge_prop_position(id, &self.physics) else {
+                sight.positions.push((guid, [f32::MAX; 3]));
+                continue;
+            };
+            sight.positions.push((guid, at.to_array()));
+        }
+    }
+
+    fn step_challenges(&mut self, marker_audio: &[u64]) {
+        let _scope = skate_core::profile::scope("z_challenges");
+        self.follow_film_setup();
+        self.challenges.step(self.ticks + 1, &self.physics, &mut self.skater, &self.input, marker_audio);
+        self.see_film_objects();
+        self.follow_dropper_requests();
+        if let Some(director) = &mut self.director {
+            // The racers' positions and the world's tick (a race is running; none otherwise).
+            let mut inputs = crate::challenges::race::RaceInputs::default();
+            if let Some(living) = self.living.as_ref() {
+                let racers = director.racers();
+                for &(racer, npc) in &racers {
+                    if let Some(p) = living.racer_position(npc) {
+                        inputs.positions.insert(racer, p);
+                    }
+                }
+                // Their tricks this tick, valued by the player's scoring table (contests and the 1-Up score them).
+                for (npc, trick) in living.npc_tricks() {
+                    let Some(&(rider, _)) = racers.iter().find(|(_, n)| *n == npc) else { continue };
+                    if let Some(d) = self.skater.scoring.data.definitions.iter().find(|d| d.metadata.id == trick) {
+                        inputs.tricks.push(crate::challenges::rider_lines::RiderTrick { rider, points: d.points as f32, category: d.metadata.score_type });
+                    }
+                }
+                inputs.world_tick = living.world_tick();
+            }
+            if let Some(career) = &self.career {
+                let f = &mut self.challenges.facts;
+                f.bails_closed = career.bails_closed;
+                f.bail_popup.clone_from(&career.popup);
+                f.bail_score = career.last_score.map_or(0, |s| s.total);
+                f.bail_pose = career.last_pose;
+                f.bail = career.last_summary;
+            }
+            let mut actions = director.step_with(&self.challenges.facts, &inputs);
+            if let Some(living) = self.living.as_mut() {
+                living.settings.challenge_quiet = director.running().is_some();
+                // Follow the leader kept half the pedestrians on 24 Nov 2026 and the sim ran at 82 ms a tick (the ped step took 60 ms with
+                // one pedestrian in the world): none, until that is understood (`challenge_peds` stays for it).
+                living.settings.challenge_peds = if director.ftl_running() { crate::living_world::FTL_PEDS_SHARE.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0 } else { 0.0 };
+            }
+            if let (Some(race), Some(living)) = (actions.race.take(), self.living.as_mut()) {
+                if let Some(lines) = race.scripted_lines {
+                    living.set_scripted_lines(lines);
+                }
+                if let Some((pack, keep)) = race.merge {
+                    if let Err(e) = living.merge_challenge_lines(&pack, keep) {
+                        director.log_error(format!("the race's lines: {e}"));
+                    }
+                }
+                for npc in race.despawn {
+                    living.despawn_scripted(npc);
+                }
+                if let Some(list) = race.reposition {
+                    let valid = living.scripted_lines_now();
+                    let spawned = living.reposition_racers(&list, valid.as_deref());
+                    director.log_error(format!("riders moved {spawned:?}"));
+                    director.racers_placed(&spawned);
+                }
+                if let Some(place) = race.place {
+                    let valid = living.scripted_lines_now();
+                    let list: Vec<(u32, String, [[f32; 4]; 4])> = place.into_iter().map(|p| (p.id, p.character, p.slot)).collect();
+                    let spawned = living.place_racers(&list, valid.as_deref());
+                    director.log_error(format!("racers placed {spawned:?}"));
+                    director.racers_placed(&spawned);
+                }
+                for c in race.clocks {
+                    if let Some(clock) = living.race_clock(c.npc) {
+                        clock.held += c.held;
+                        clock.extra += c.extra;
+                        (clock.moving, clock.scale) = (c.moving, c.scale);
+                    }
+                }
+            }
+            if let Some(volumes) = actions.arm {
+                self.challenges.arm(volumes);
+            }
+            if let Some(active) = actions.active {
+                self.challenges.set_active(active, &mut self.skater);
+            }
+            if let Some(pinned) = actions.pin {
+                self.pinned = pinned;
+            }
+            if let Some(held) = actions.hold {
+                self.held = held;
+                if !held {
+                    self.physics.set_pinned(self.pinned);
+                }
+            }
+            if let Some(rate) = actions.sim_rate {
+                self.sim_rate = rate;
+            }
+            // The presentation sim controller (upstream 91e1d53e `apply_sim_control`).
+            if let Some(paused) = actions.world_paused {
+                self.world_paused = paused;
+            }
+            if let Some(fixed) = actions.fix_in_air {
+                self.physics.set_fixed_in_air(fixed);
+            }
+            if let Some(mask) = actions.input_mask {
+                self.controls.actor_flags = mask;
+            }
+            if let Some(filter) = actions.dropper_filter.take() {
+                if let Some(d) = self.dropper.as_mut() {
+                    d.set_filter(filter);
+                }
+            }
+            if let Some(blocked) = actions.dropper_blocked {
+                self.dropper_blocked = blocked;
+            }
+            if let Some(blocks) = actions.marker_blocks {
+                self.marker_blocks = blocks;
+                if let Some(m) = self.markers.as_mut() {
+                    m.blocks = blocks;
+                }
+            }
+            if let Some(matrix) = actions.marker_at {
+                let foot_forward = self.skater.animation.foot_forward();
+                if let Some(m) = self.markers.as_mut() {
+                    m.place_at(matrix, true, foot_forward);
+                    director.log_error("session marker placed at the round's start".into());
+                }
+            }
+            // The run's newest teleport wins; one that finds another in flight waits for it (a Hall of Meat bail at rest
+            // asks while the start's is still arriving: refused outright, the skater got up where it fell).
+            if let Some(request) = actions.teleport {
+                self.run_teleport = Some(request);
+            }
+            if let Some((matrix, on_board)) = self.run_teleport {
+                if !self.skater.teleport_pending() {
+                    self.run_teleport = None;
+                    // skate_vita (owner, 21 Dec): a pinned player arrives at rest; it kept the speed it rode with and
+                    // glided off the start while the pad was ignored.
+                    let velocity = self.pinned.then_some([0.0; 3]);
+                    if let Err(e) = self.skater.travel_ex(matrix, velocity, on_board) {
+                        director.log_error(format!("the run's teleport failed: {e}"));
+                    }
+                }
+            }
+        }
     }
 
     /// One fixed tick with this pad state.
@@ -655,6 +1225,10 @@ impl Session {
             }
             None => state,
         };
+        // The pieces placed since are welded to what they touch before the skater meets them.
+        if let Some(dropper) = self.dropper.as_mut().filter(|d| d.needs_weld()) {
+            dropper.weld(&mut self.physics, &self.asset_root);
+        }
         // While the editor is open it takes the pad and the skater gets a neutral one.
         let mut editor_events = Vec::new();
         let state = match self.dropper.as_mut().filter(|d| d.is_open()) {
@@ -664,22 +1238,32 @@ impl Session {
                 let exit = editor_events.contains(&crate::object_dropper::Event::Exit);
                 if exit {
                     dropper.close(&mut self.physics, &self.asset_root);
-                    self.to_spawner();
+                    self.leave_editor();
                 }
                 XboxState::default()
             }
             None => state,
         };
         lap(0);
+        // A presentation's PauseSim (tutorial 10): the world does not step (no input, physics, presentation capture
+        // or population); the challenge slot and the director keep going, the objectives only while
+        // EvaluateObjectivesWhileSimPaused holds (upstream 91e1d53e: pause manager mode 5, `world_steps`).
+        if self.world_paused {
+            let report = StepReport { editor: editor_events, ..StepReport::default() };
+            self.step_challenges(&[]);
+            return report;
+        }
         // 1. PreUpdate customiser preferences.
         crate::customiser::apply_preferences(&self.profile, &mut self.physics, &mut self.skater.animation);
-        // 2. Input.
+        // 2. Input (a pinned player's pad is neutral: upstream zeroes the gameplay actions while pinned).
+        let _ = crate::input::live_input::publish(&mut self.marker_input, state);
+        let state = if self.pinned { XboxState::default() } else { state };
         let published = crate::input::live_input::publish(&mut self.input, state);
         // 2b. Session markers: after the input, before the controls (the reference's
         // `SimulationSet::Input` → marker `update` → `SimulationSet::Controls`).
         let mut report = StepReport { editor: editor_events, ..StepReport::default() };
         if let Some(markers) = &mut self.markers {
-            report.marker_audio = markers.update(self.physics.period().as_secs_f64(), &self.input, &self.physics, &mut self.skater);
+            report.marker_audio = markers.update(self.physics.period().as_secs_f64(), &self.marker_input, &self.physics, &mut self.skater);
         }
         // 3. Controls: body of controls::sample.
         let mut map = published.0.actions();
@@ -710,6 +1294,18 @@ impl Session {
             living.before_physics(&mut self.physics, &self.skater);
         }
         lap(3);
+        if self.pinned || self.held || self.physics.animation_profile.force_braking {
+            self.physics.set_pinned(self.pinned || self.held);
+        }
+        // skate_vita (owner, 21 Dec): a pinned skater standing on the ground stays put. Retail's force brake only holds
+        // below 0.1 m/s, and a skater settling at a start spot (or on a slope) is above it, so it crept and rolled away
+        // while the pad was ignored. The horizontal speed of a slow, grounded, pinned skater is taken off.
+        if self.pinned && self.skater.physical_state_id() == 100 {
+            hold_pinned(&mut self.physics);
+        }
+        if let Some(timestep) = self.sim_rate {
+            self.camera.presentation_rate_requests.push(skate_core::camera::SimulationRateRequest { timestep, ticks: 1 });
+        }
         if !self.physics.failed {
             let mut actions = published.0.actions();
             let input_available = published.0.controller_available();
@@ -745,9 +1341,17 @@ impl Session {
             if let Some(living) = &mut self.living {
                 let _scope = skate_core::profile::scope("z_living_world");
                 let camera = self.presentation.pair().map(|(_, now)| now.camera.translation);
+                // The NPC skaters behind the camera or past the fog are not posed (they cannot be seen).
+                living.npcs.view = self.presentation.pair().map(|(_, now)| (now.camera.translation, now.camera.rotation * glam::Vec3::NEG_Z));
+                // A watched skater is posed wherever it is.
+                living.npcs.watched = self.director.as_ref().and_then(|d| d.staging().watch);
                 let period = self.physics.period().as_secs_f64();
                 living.after_physics(&mut self.physics, &mut self.skater, period, camera);
             }
+        }
+        // The challenge slot after the living world (upstream's challenge systems run after the physics set).
+        if report.error.is_none() {
+            self.step_challenges(&report.marker_audio);
         }
         lap(6);
         // The career stats after the population (skate-game's `track` after `SimulationSet::Physics`; the ped hits are
@@ -787,6 +1391,24 @@ impl Session {
         }
         lap(7);
         let total = (std::time::Instant::now() - started).as_secs_f32() * 1000.0;
+        {
+            // Per-phase average and worst over 600 ticks (10 s), with a race on or not.
+            static ACC: std::sync::Mutex<([f32; 9], [f32; 9], u32)> = std::sync::Mutex::new(([0.0; 9], [0.0; 9], 0));
+            if let Ok(mut a) = ACC.lock() {
+                for (i, v) in laps.iter().chain(std::iter::once(&total)).enumerate() {
+                    a.0[i] += v;
+                    a.1[i] = a.1[i].max(*v);
+                }
+                a.2 += 1;
+                if a.2 >= 600 {
+                    let n = a.2 as f32;
+                    let avg: Vec<String> = a.0.iter().zip(&a.1).map(|(s, m)| format!("{:.1}/{:.1}", s / n, m)).collect();
+                    println!("SIM_PHASES avg/max ms over {} ticks (dropper, input, window, before, physics, props, living, rest, total): {}; director {}",
+                        a.2, avg.join(" "), self.director.is_some());
+                    *a = ([0.0; 9], [0.0; 9], 0);
+                }
+            }
+        }
         if total > 40.0 {
             static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 20 == 0 {
@@ -879,6 +1501,132 @@ impl Session {
         let (s, c) = heading.sin_cos();
         // teleports.json layout: rows right, up, forward, translation.
         self.skater.travel_to([[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [x, y, z, 1.0]])
+    }
+
+    /// skate_vita (Phase 5 C4): arms a challenge's trigger volumes (replacing the armed set).
+    pub fn arm_volumes(&mut self, volumes: Vec<crate::challenges::ArmedVolume>) {
+        self.challenges.arm(volumes);
+    }
+
+    /// Installs the challenge director (the map's own the spots); its boundaries are armed on the next tick.
+    pub fn set_director(&mut self, director: Option<crate::challenges::director::Director>) {
+        self.challenges.reset();
+        self.challenges.set_active(false, &mut self.skater);
+        self.challenges.track_player = director.is_some();
+        self.pinned = false;
+        // The presentation's controls go with the director (a left pause would freeze the world).
+        self.world_paused = false;
+        self.held = false;
+        self.physics.set_fixed_in_air(false);
+        self.controls.actor_flags = 0;
+        self.marker_blocks = (false, false);
+        self.dropper_blocked = false;
+        if let Some(m) = self.markers.as_mut() {
+            m.blocks = (false, false);
+        }
+        self.director = director;
+    }
+
+    /// The windows (ticks) of the highlights the challenge in play keeps.
+    pub fn highlight_windows(&self) -> Vec<(u64, u64)> {
+        self.director.as_ref().map(|d| d.highlight_windows()).unwrap_or_default()
+    }
+
+    pub fn director_mut(&mut self) -> Option<&mut crate::challenges::director::Director> {
+        self.director.as_mut()
+    }
+
+    /// Starts or stops gathering the challenge facts each tick ([`Self::challenge_facts`]).
+    pub fn set_challenge_active(&mut self, active: bool) {
+        self.challenges.set_active(active, &mut self.skater);
+    }
+
+    /// What the last tick gave a challenge host (volumes entered and exited, banked sequences, tricks, markers, ...).
+    pub fn challenge_facts(&self) -> &crate::challenges::ChallengeFacts {
+        &self.challenges.facts
+    }
+
+    /// The challenge slot's cost: the last tick and the worst since the last call, ms.
+    pub fn take_challenge_cost(&mut self) -> (f32, f32) {
+        let cost = (self.challenges.tick_ms, self.challenges.max_ms);
+        self.challenges.max_ms = 0.0;
+        cost
+    }
+
+    /// A challenge AI skater (AI.SpawnAI) on `line` at `position` (living world only); ambient skaters stop spawning
+    /// while one rides.
+    pub fn spawn_scripted_skater(&mut self, line: [u8; 16], character: &str, slot: u8, position: [f32; 3], heading: f32) -> Option<skate_core::living_world::LivingWorldId> {
+        self.living.as_mut()?.spawn_scripted(line, character, slot, position, heading)
+    }
+
+    /// The lines the scripted skaters spawned from now on may take (None: no filter); sorted here.
+    pub fn set_scripted_lines(&mut self, lines: Option<Vec<[u8; 16]>>) {
+        if let Some(l) = self.living.as_mut() {
+            l.set_scripted_lines(lines);
+        }
+    }
+
+    /// A scripted skater's race clock (Phase 5 C9): frames held and the band's extra frames, `moving` once released.
+    pub fn racer_clock(&mut self, id: skate_core::living_world::LivingWorldId) -> Option<&mut crate::living_world::NpcRaceClock> {
+        self.living.as_mut()?.race_clock(id)
+    }
+
+    /// A scripted skater's deck position now.
+    pub fn racer_position(&self, id: skate_core::living_world::LivingWorldId) -> Option<[f32; 3]> {
+        self.living.as_ref()?.racer_position(id)
+    }
+
+    /// AI.UnspawnAI.
+    pub fn despawn_scripted_skater(&mut self, id: skate_core::living_world::LivingWorldId) {
+        if let Some(l) = self.living.as_mut() {
+            l.despawn_scripted(id);
+        }
+    }
+
+    /// A challenge's AI line set added to (`keep`) or dropped from the NPC skaters' lines; its line ids.
+    pub fn merge_challenge_lines(&mut self, pack: &[u8], keep: bool) -> Result<Vec<[u8; 16]>, String> {
+        self.living.as_mut().ok_or("no living world")?.merge_challenge_lines(pack, keep)
+    }
+
+    /// An NPC line's first point.
+    pub fn npc_line_start(&self, line: &[u8; 16]) -> Option<[f32; 3]> {
+        self.living.as_ref()?.line_start(line)
+    }
+
+    /// The loaded world's NPC skater characters (keys).
+    /// The living world's characters' speech voices (`skater_profiles.json` `characters.*.voice`).
+    pub fn skater_voices(&self) -> std::collections::BTreeMap<String, u32> {
+        self.living.as_ref().map_or_else(Default::default, |l| l.population.npc.voices.clone())
+    }
+
+    pub fn skater_characters(&self) -> Vec<String> {
+        self.living.as_ref().and_then(|l| l.population.skaters.as_ref()).map_or_else(Vec::new, |s| s.characters.iter().map(|c| c.key.clone()).collect())
+    }
+
+    /// Whether the pad is ignored now (a challenge pinned the player).
+    pub fn player_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Pins the player (retail AI.PinAI): the pad drives nothing and a nearly stopped skater brakes.
+    pub fn set_player_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+    }
+
+    /// A presentation's SetSimRate (`Some(timestep)` every tick until `None`).
+    pub fn set_sim_rate(&mut self, timestep: Option<f32>) {
+        self.sim_rate = timestep;
+    }
+
+    /// A teleport landing on the board or on foot (a challenge start: `spawn_offboard`).
+    pub fn teleport_ex(&mut self, matrix: [[f32; 4]; 4], on_board: bool) -> Result<(), String> {
+        self.skater.travel_ex(matrix, None, on_board)
+    }
+
+    /// A teleport on the board with its arrival speed.
+    #[cfg(test)]
+    pub(crate) fn teleport_at_speed(&mut self, matrix: [[f32; 4]; 4], velocity: [f32; 3]) -> Result<(), String> {
+        self.skater.travel_ex(matrix, Some(velocity), true)
     }
 
     /// Teleports the skater to a locator (the Challenge Map's locations: `teleports.json` rows right, up, forward,
@@ -1094,5 +1842,20 @@ mod tests {
         session.suspend_session_markers();
         run(&mut session, LB | UP, 30, &mut audio);
         assert!(!session.marker_view().visible);
+    }
+}
+
+/// A pinned skater on the ground slower than this (m/s) is held still.
+const PIN_HOLD_BELOW: f32 = 2.5;
+
+fn hold_pinned(physics: &mut crate::physics::GamePhysics) {
+    use skate_core::physics::board::BodyId;
+    let deck = physics.board.bodies_mut()[BodyId::Deck.index()].rates.linear_velocity;
+    if deck.x.hypot(deck.z) >= PIN_HOLD_BELOW {
+        return;
+    }
+    for body in physics.board.bodies_mut() {
+        body.rates.linear_velocity.x = 0.0;
+        body.rates.linear_velocity.z = 0.0;
     }
 }

@@ -8,11 +8,11 @@
 //!
 //! Hooks per entry: `visible`, `enabled`, `on_select` (an interceptor may ask
 //! for a confirmation first), `on_highlight`, and value get/set for settings
-//! rows. An entry without a handler is shown greyed (retail's own disabled row
+//! rows. An entry without a handler is shown grayed (retail's own disabled row
 //! state): engine features and mods enable an entry by registering a handler.
 //!
 //! Engine-independent: no rendering, file I/O or ECS. Actions and events use
-//! stable string ids so they can be serialised (multiplayer-ready).
+//! stable string ids so they can be serialized (multiplayer-ready).
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ pub enum EntryKind {
     Category,
     Item,
     Setting,
-    /// Challenge Map nodes (FE 17) by vault class; ids are vault keys, greyed until a handler exists (b244, b253).
+    /// Challenge Map nodes (FE 17) by vault class; ids are vault keys, grayed until a handler exists (b244, b253).
     MapListing,
     MapFilter,
     MapCategory,
@@ -119,7 +119,7 @@ pub enum Owner {
 
 /// Facts the host publishes (missing = 0). Retail rules read these.
 pub mod facts {
-    /// Number of SFX packs (retail hides and greys the SFX pack row at <= 1).
+    /// Number of SFX packs (retail hides and grays the SFX pack row at <= 1).
     pub const SFX_PACKS: &str = "sfx_packs";
     /// 1 when Project 10 is unlocked (retail skips the item otherwise).
     pub const PROJECT10_UNLOCKED: &str = "project10_unlocked";
@@ -148,6 +148,12 @@ pub mod facts {
     pub const FE_STATE: &str = "fe_state";
     /// 1 in an online session state (retail sub_82743FC0).
     pub const ONLINE_SESSION: &str = "online_session";
+
+    /// skate_vita (Phase 5 C5): 1 when the location unlock `name` is granted (or unlock-all is on): its Challenge Map
+    /// leaves show (`MenuData::map_locks`).
+    pub fn location(name: &str) -> String {
+        format!("location.{name}")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,6 +350,10 @@ pub struct MenuData {
     pub map_markers: std::collections::BTreeMap<String, MapMarker>,
     /// Challenge Map listings flagged `IsDebug` in the vault (research b479): hidden unless Debug Menus is on.
     pub map_debug: std::collections::BTreeSet<String>,
+    /// skate_vita (Phase 5 C5): Challenge Map location leaves that can be locked (leaf key -> its location unlock
+    /// name): each shows only while fact [`facts::location`] of its name is not 0 (retail `Unlock.IsLocationUnlocked`
+    /// 82839C38 asks the unlock store at run time; the bake keeps the leaf and its name).
+    pub map_locks: std::collections::BTreeMap<String, String>,
 }
 
 /// One Challenge Map location marker (research b263 / b264 / b265): the icon texture name (`mini_teleport`), the
@@ -353,10 +363,14 @@ pub struct MapMarker {
     pub icon: String,
     pub point: [f32; 2],
     pub bounds: [i32; 6],
+    /// skate_vita: a challenge's family (its `map_category`) and the map it is drawn on; a challenge list shows the
+    /// icons sharing both with the highlighted row (`82649CD8`). Empty on a location's marker.
+    pub group: String,
+    pub area: String,
 }
 
 impl MapMarker {
-    /// Map pixels relative to the map centre (`sub_8268DB68`): size b5 x b6 over the bounds b2..b1 (x) and b4..b3
+    /// Map pixels relative to the map center (`sub_8268DB68`): size b5 x b6 over the bounds b2..b1 (x) and b4..b3
     /// (z), shrunk to 99% / 95%.
     pub fn projected(&self) -> [f32; 2] {
         let b = self.bounds.map(|v| v as f32);
@@ -663,7 +677,7 @@ struct Hooks {
 
 // ---------------------------------------------------------------- events
 
-/// A menu action with stable ids (serialisable; the host applies it).
+/// A menu action with stable ids (serializable; the host applies it).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
     Select { entry: EntryRef },
@@ -692,7 +706,7 @@ pub struct MenuEvent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    /// Not in the current menu, hidden or greyed: nothing happens.
+    /// Not in the current menu, hidden or grayed: nothing happens.
     Ignored,
     /// Show this popup; answer with `MenuAction::Confirm`.
     Confirm(Popup),
@@ -761,7 +775,7 @@ impl MenuRegistry {
         let career = Rule::Mode(vec!["Career".to_owned()]);
         let rules: Vec<(EntryRef, Option<Rule>, Option<Rule>)> = vec![
             // Settings: GameSettings_GetNumOptions stops at the SFX pack row with <= 1 pack;
-            // IsItemEnabled (sub_8260D648) greys it, Difficulty when online, Skate Feed when unavailable.
+            // IsItemEnabled (sub_8260D648) grays it, Difficulty when online, Skate Feed when unavailable.
             (EntryRef::setting("ID_GAMESETTINGS_SFXPACK"), Some(packs.clone()), Some(packs)),
             (EntryRef::setting("ID_GAMESETTINGS_DIFFICULTY_SETTINGS"), None, Some(not_online)),
             (EntryRef::setting("ID_GAMESETTINGS_SKATEFEED_SETTINGS"), None, Some(Rule::fact(SKATE_FEED_AVAILABLE, Cmp::Ne, 0.0))),
@@ -788,6 +802,12 @@ impl MenuRegistry {
         let debug: Vec<EntryRef> = self.data.map_debug.iter().map(|id| EntryRef::map(EntryKind::MapListing, id)).collect();
         for entry in debug {
             self.hooks_mut(entry).visible.push((retail.clone(), Condition::Rule(Rule::fact(DEBUG_MENUS, Cmp::Ne, 0.0))));
+        }
+        // Lockable location leaves (skate_vita, Phase 5 C5): shown while their location is unlocked.
+        let locks: Vec<(EntryRef, String)> =
+            self.data.map_locks.iter().map(|(id, name)| (EntryRef::map(EntryKind::FeLocation, id), facts::location(name))).collect();
+        for (entry, fact) in locks {
+            self.hooks_mut(entry).visible.push((retail.clone(), Condition::Rule(Rule::fact(&fact, Cmp::Ne, 0.0))));
         }
         for (entry, visible, enabled) in rules {
             let hooks = self.hooks_mut(entry);
@@ -878,6 +898,15 @@ impl MenuRegistry {
         }
     }
 
+    /// Replace the Challenge Map tree (the challenge folders rebuilt for the player's status); mod edits replay on it.
+    pub fn set_map_nodes(&mut self, nodes: Vec<MapNode>) {
+        self.base.map_nodes = nodes;
+        self.data = self.base.clone();
+        for (_, edit) in &self.edits {
+            let _ = self.data.apply(edit);
+        }
+    }
+
     /// Drop everything `owner` registered or edited (mod disabled / feature off).
     pub fn remove_owner(&mut self, owner: &Owner) {
         for hooks in self.hooks.values_mut() {
@@ -912,7 +941,7 @@ impl MenuRegistry {
         self.hooks.get(entry).is_some_and(|h| h.handlers.iter().any(|h| h.select) || !h.values.is_empty())
     }
 
-    /// Greyed unless a handler (or value binding) exists and the top enabled rule holds.
+    /// Grayed unless a handler (or value binding) exists and the top enabled rule holds.
     /// A settings link is enabled when its screen has an enabled row.
     pub fn enabled(&self, entry: &EntryRef, ctx: &MenuContext) -> bool {
         self.enabled_at(entry, ctx, 0)

@@ -146,6 +146,18 @@ pub mod main_cast {
         }
     }
 
+    /// Speech_Play's request param (824AC050): a one-hot mask `1 << (param - 1)` (0 below 1) in the word its event
+    /// reads it from (268: w[11]; 271 / 274 / 275: w[12]; 280: w[13]); other events ignore it.
+    pub fn set_param(w: &mut Block, event: u16, param: i32) {
+        let word = match event {
+            268 => 11,
+            271 | 274 | 275 => 12,
+            280 => 13,
+            _ => return,
+        };
+        w[word] = if (1..=32).contains(&param) { 1 << (param - 1) } else { 0 };
+    }
+
     /// `sub_824AC438`: the main-cast events a ped's speech value requests on the main-cast path (a
     /// ped without a living-world speaker, `S+116 == 0`), in order (empty: none). 29 requests
     /// `1014_bored` (141) and then `1002_amb_chat` (136): two requests, the second through the same
@@ -515,6 +527,20 @@ mod tests {
             i += 1;
             v
         }
+    }
+
+    /// 824AC050: PlaySkaterSpeech's param as a one-hot mask in the word its event requests (1-Up margin: 268, w[11]).
+    #[test]
+    fn a_speech_param_is_a_one_hot_mask_in_its_events_word() {
+        let mut w: main_cast::Block = [0; 14];
+        main_cast::set_param(&mut w, 268, 3);
+        assert_eq!(main_cast::request_words(268, &w)[2], 0b100);
+        main_cast::set_param(&mut w, 268, -1);
+        assert_eq!(w[11], 0, "no param: no bit");
+        main_cast::set_param(&mut w, 280, 1);
+        assert_eq!(w[13], 1);
+        main_cast::set_param(&mut w, 265, 2);
+        assert_eq!(w, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], "other events ignore it");
     }
 
     #[test]

@@ -41,10 +41,41 @@ pub(crate) fn recycle(world: BoardWorld) {
     if buffers.triangles.capacity() == 0 {
         return;
     }
+    keep(buffers);
+}
+
+fn keep(buffers: skate_core::physics::board_world::WorldBuffers) {
     if let Ok(mut pool) = RECYCLED.lock() {
+        // A set of a window larger than the reserved ones goes: kept, one window of 78,012 triangles in University held
+        // 16 MB for the rest of the session, beside three sets of up to 78,000.
+        let reserved = RESERVED.lock().map(|r| r.clone()).unwrap_or_default();
+        if !reserved.is_empty() && !reserved.contains(&buffers.triangles.capacity()) {
+            return;
+        }
         pool.push(buffers);
         pool.sort_by_key(|b| std::cmp::Reverse(b.triangles.capacity()));
         pool.truncate(KEEP_SETS);
+    }
+}
+
+/// The sizes `ensure_buffers` reserved for the streamed world (empty: none).
+static RESERVED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// The longest a background build waits for a reserved set in use: the last window's is on its way back.
+const SET_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A kept set for `triangles`, waited for when all that could hold them are in use (`wait`: a build of the background
+/// thread, not one the tick makes itself). Empty when no reserved set is that large, or none came back in time.
+fn take_or_wait(triangles: usize, wait: bool) -> skate_core::physics::board_world::WorldBuffers {
+    let started = std::time::Instant::now();
+    loop {
+        let set = take_buffers(triangles);
+        if set.triangles.capacity() > 0 || !wait || started.elapsed() >= SET_WAIT {
+            return set;
+        }
+        if !RESERVED.lock().is_ok_and(|r| r.iter().any(|&size| size >= triangles)) {
+            return set;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
     }
 }
 
@@ -82,6 +113,9 @@ pub(crate) fn in_reserve_scope(reserve: &mut dyn FnMut()) {
 /// A world without windows (a park, the Course) needs no buffer sets: their memory goes back, in one piece while it is
 /// next to itself, for that world's own large blocks (MegaPark's collision takes 21 MB at once).
 pub fn release_buffers() {
+    if let Ok(mut reserved) = RESERVED.lock() {
+        reserved.clear();
+    }
     if let Ok(mut pool) = RECYCLED.lock() {
         pool.clear();
     }
@@ -96,6 +130,9 @@ pub fn ensure_buffers(sizes: &[usize]) {
         held.sort_unstable();
         wanted.sort_unstable();
         if held == wanted {
+            if let Ok(mut reserved) = RESERVED.lock() {
+                *reserved = held;
+            }
             return;
         }
         pool.clear();
@@ -111,6 +148,9 @@ pub fn ensure_buffers(sizes: &[usize]) {
         }
         // Largest first, as `recycle` keeps them (`take_buffers` takes the smallest that holds a window).
         pool.sort_by_key(|b| std::cmp::Reverse(b.triangles.capacity()));
+        if let Ok(mut reserved) = RESERVED.lock() {
+            *reserved = pool.iter().map(|b| b.triangles.capacity()).collect();
+        }
     }
 }
 
@@ -373,8 +413,9 @@ impl ClusterSet {
         // What this window holds, not its clusters' sum: 64,269 by the clusters, past a set of 64,000 that held the window,
         // was a fresh 10.6 MB refused in University.
         let needed: usize = selected.iter().flat_map(|runs| runs.iter()).filter(|run| regions.is_none_or(|r| r.iter().any(|r| run.bounds.overlaps(*r)))).map(|run| run.triangles.len()).sum();
-        let skate_core::physics::board_world::WorldBuffers { triangles, triangle_bounds, packed_surfaces } = take_buffers(needed);
-        let room = needed + needed / 4;
+        let skate_core::physics::board_world::WorldBuffers { triangles, triangle_bounds, packed_surfaces } = take_or_wait(needed, cached && BACKGROUND.load(Ordering::Relaxed));
+        // Beside reserved sets a fresh one serves this window only: no room for the next ones in it.
+        let room = if RESERVED.lock().is_ok_and(|r| !r.is_empty()) { needed } else { needed + needed / 4 };
         let fresh = triangles.capacity() < needed || packed_surfaces.capacity() < needed || triangle_bounds.capacity() < needed;
         let t_buffers = t0.elapsed();
         let (triangles, packed_surfaces, triangle_bounds) = if fresh {
@@ -496,6 +537,37 @@ fn lead(velocity: [f32; 3]) -> [f32; 3] {
     }
     let scale = if length > MAX_LEAD { MAX_LEAD / length } else { 1.0 };
     [x * scale, 0.0, z * scale]
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    /// The sizes are smaller than any other test's window: those share the pool.
+    #[test]
+    fn a_window_waits_for_a_reserved_set_and_a_larger_ones_set_is_not_kept() {
+        ensure_buffers(&[4, 4, 2]);
+        let (a, b) = (take_or_wait(3, true), take_or_wait(4, true));
+        assert_eq!((a.triangles.capacity(), b.triangles.capacity()), (4, 4));
+        // Both large sets are in use: the next window waits for the one coming back.
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            keep(a);
+        });
+        assert_eq!(take_or_wait(3, true).triangles.capacity(), 4);
+        back.join().unwrap();
+        // In the tick, or for a window no reserved set holds, nothing waits.
+        let started = std::time::Instant::now();
+        assert_eq!(take_or_wait(3, false).triangles.capacity(), 0);
+        assert_eq!(take_or_wait(5, true).triangles.capacity(), 0);
+        assert!(started.elapsed() < SET_WAIT);
+        keep(skate_core::physics::board_world::WorldBuffers { triangles: Vec::with_capacity(5), ..Default::default() });
+        assert_eq!(RECYCLED.lock().unwrap().iter().map(|s| s.triangles.capacity()).collect::<Vec<_>>(), [2]);
+        keep(b);
+        assert_eq!(RECYCLED.lock().unwrap().iter().map(|s| s.triangles.capacity()).collect::<Vec<_>>(), [4, 2]);
+        release_buffers();
+        assert!(RECYCLED.lock().unwrap().is_empty() && RESERVED.lock().unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -674,6 +746,8 @@ impl Window {
                     if let Some(init) = init {
                         init();
                     }
+                    // The card serves this build first (`io_gate::urgent`): the sim waits for the window.
+                    let _urgent = skate_data::io_gate::urgent();
                     let started = std::time::Instant::now();
                     // A session that ended meanwhile no longer receives: its buffers go back.
                     if let Err(std::sync::mpsc::SendError(Ok((world, _)))) = tx.send(set.world(Some(&regions)).map(|w| (w, started.elapsed().as_secs_f32() * 1000.0))) {

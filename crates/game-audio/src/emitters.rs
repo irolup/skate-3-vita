@@ -163,7 +163,7 @@ impl Native {
     }
 
     /// Unload one emitter bank (the listener moved away from every emitter that plays it).
-    fn unload_bank(&mut self, stem: &str) {
+    pub(crate) fn unload_bank(&mut self, stem: &str) {
         if let Some(id) = self.banks.remove(stem) {
             if let Ok(mut runtime) = self.shared.lock() {
                 runtime.unload_bank(id);

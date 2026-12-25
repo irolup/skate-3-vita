@@ -17,6 +17,9 @@
 //! - `markers/<texture>.png`: the marker colours' pass textures (the visual indicators' PNGs).
 //! - `parks/<layout>.park`: the Park Setup templates' stock layouts (`park_lots`, the lots and their templates).
 //!
+//! The challenges' static scenery (`scenery.skate`, tools/mission_objects.py: one template per mission hull, in world
+//! space) joins the terrain part as items of no category, which the editor never lists.
+//!
 //! `<part>` is `terrain` (static pieces) or `props` (dynamic props).
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -55,9 +58,15 @@ pub fn bake(install: &Path, out: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     let mut costs: BTreeMap<String, Cost> = BTreeMap::new();
     let mut parts = serde_json::Map::new();
-    for part in PARTS {
-        let map = SkateMap::parse_render_only(&std::fs::read(source.join(format!("{part}.skate"))).map_err(|e| format!("{part}.skate: {e}"))?)?;
-        let sidecar = read_json(&source.join(format!("{part}.json")))?;
+    let scenery = source.join("scenery.skate").is_file().then_some(("terrain", "scenery"));
+    if scenery.is_none() {
+        println!("  no scenery.skate (run tools/mission_objects.py): the challenges' own trucks, cars and banners are missing");
+    }
+    let mut hidden = Vec::new();
+    for (part, file) in PARTS.map(|p| (p, p)).into_iter().chain(scenery) {
+        let map = SkateMap::parse_render_only(&std::fs::read(source.join(format!("{file}.skate"))).map_err(|e| format!("{file}.skate: {e}"))?)?;
+        let sidecar = read_json(&source.join(format!("{file}.json")))?;
+        let (first_texture, before) = parts.get(part).and_then(|p: &serde_json::Value| Some((p["textures"].as_u64()? as usize, p["texture_bytes"].as_array()?.clone()))).unwrap_or_default();
         let mut objects = Vec::new();
         for extension in map.extensions.iter().filter(|e| e.tag == *b"MOBJ") {
             objects.extend(skate_data::skate_map::parse_static_objects(&map, extension)?);
@@ -69,13 +78,18 @@ pub fn bake(install: &Path, out: &Path) -> Result<(), String> {
         let ranges: Vec<(u32, u32)> = templates.iter().map(|t| (t.1, t.2)).collect();
         let (render, draw_ranges) = crate::map::build_prop_render(&map, &ranges)?;
         for (n, texture) in render.textures.iter().enumerate() {
-            files.push(File { path: format!("{DIR}/{part}/textures/{n}.tex"), bytes: texture_to_pack(texture) });
+            files.push(File { path: format!("{DIR}/{part}/textures/{}.tex", first_texture + n), bytes: texture_to_pack(texture) });
         }
         let texture_bytes: Vec<usize> = render.textures.iter().map(vita_pack::texture::Texture::bytes).collect();
         for ((template, first, count), draws) in templates.iter().zip(&draw_ranges) {
-            let item = cut(&render, draws.clone()).map_err(|e| format!("{part} {template}: {e}"))?;
+            let mut item = cut(&render, draws.clone()).map_err(|e| format!("{part} {template}: {e}"))?;
+            for d in &mut item.draws {
+                for t in [&mut d.albedo, &mut d.lightmap].into_iter().flatten() {
+                    *t += first_texture as u16;
+                }
+            }
             let bytes = item.to_pack();
-            if ItemRender::from_pack(&bytes, render.textures.len())? != item {
+            if ItemRender::from_pack(&bytes, first_texture + render.textures.len())? != item {
                 return Err(format!("{part} {template}: item render does not read back"));
             }
             let mut textures: Vec<u16> = item.draws.iter().flat_map(|d| [d.albedo, d.lightmap]).flatten().collect();
@@ -109,7 +123,7 @@ pub fn bake(install: &Path, out: &Path) -> Result<(), String> {
             }
         }
         println!(
-            "  {part}: {} templates, {} draws, {} triangles, {} textures ({} KiB), vertices {} KiB",
+            "  {file}: {} templates, {} draws, {} triangles, {} textures ({} KiB), vertices {} KiB",
             templates.len(),
             render.draws.len(),
             render.indices.len() / 3,
@@ -117,12 +131,19 @@ pub fn bake(install: &Path, out: &Path) -> Result<(), String> {
             texture_bytes.iter().sum::<usize>() / 1024,
             render.vertex_data.len() / 1024
         );
-        parts.insert(part.to_owned(), serde_json::json!({ "textures": render.textures.len(), "texture_bytes": texture_bytes }));
+        if file != part {
+            hidden.extend(objects.iter().map(|o| {
+                let (template, hull) = o.name.split_once('/').unwrap_or((&o.name, ""));
+                serde_json::json!({ "id": format!("mission:{hull}"), "name": hull, "kind": part, "sub": "mission", "template": template, "teleporter": false })
+            }));
+        }
+        let all: Vec<serde_json::Value> = before.into_iter().chain(texture_bytes.iter().map(|&b| b.into())).collect();
+        parts.insert(part.to_owned(), serde_json::json!({ "textures": all.len(), "texture_bytes": all }));
     }
 
     // The slim catalogue: items with their costs, the caps that are set, the tree and the tuning as exported.
     let mut items = Vec::new();
-    for item in catalog["items"].as_array().ok_or("catalog.json: no items")? {
+    for item in catalog["items"].as_array().ok_or("catalog.json: no items")?.iter().chain(&hidden) {
         let mut out = serde_json::Map::new();
         for key in ["id", "name", "kind", "sub", "template", "teleporter"] {
             out.insert(key.to_owned(), item[key].clone());
@@ -207,6 +228,14 @@ pub fn bake(install: &Path, out: &Path) -> Result<(), String> {
             files.push(File { path, bytes });
         }
     }
+    // The park lessons run on this layout (tut_skpk_01..05).
+    for layout in ["startpark_tutorialsignup"] {
+        let path = format!("{DIR}/parks/{layout}.park");
+        if !files.iter().any(|f| f.path == path) {
+            let bytes = std::fs::read(stock.join(format!("{layout}.park"))).map_err(|e| format!("{layout}.park: {e}"))?;
+            files.push(File { path, bytes });
+        }
+    }
     files.push(File { path: format!("{DIR}/catalog.json"), bytes: serde_json::to_vec(&slim).map_err(|e| e.to_string())? });
 
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
@@ -239,7 +268,9 @@ fn park_worlds(install: &Path, catalog: &serde_json::Value) -> Result<Vec<serde_
     for (world, row) in worlds["worlds"].as_object().into_iter().flatten() {
         let layout = row["layout"].as_str().unwrap_or_default();
         let listed = teleports["destinations"].as_array().into_iter().flatten().any(|d| d["world"].as_str() == Some(world));
-        if listed && !templates.contains(&layout) {
+        // (A DLC map's layout is baked into its map pack: its `.park` file stays in the package.)
+        let on_disc = private.join("stock/data/skatepark").join(format!("{layout}.park")).is_file();
+        if listed && on_disc && !templates.contains(&layout) {
             rows.push(serde_json::json!({ "world": world, "layout": layout }));
         }
     }

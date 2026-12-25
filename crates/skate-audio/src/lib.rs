@@ -40,6 +40,7 @@ pub mod formats;
 pub mod frontend;
 pub mod grain;
 pub mod mixer;
+pub mod music;
 pub mod mixmap;
 pub mod player;
 pub mod prof;

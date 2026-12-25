@@ -23,6 +23,8 @@ pub struct StaticScene<'a> {
     props: Option<(&'a BoardWorld, &'a QueryMetadata)>,
     /// The traffic cars (`BipedWorld::vehicles`), answered with the Ground pool after the map's external solids.
     vehicles: Option<&'a crate::modding::bridge::MovingQueries>,
+    /// The rails after the map's (`BipedWorld::rails`).
+    rails: Option<crate::grind_world::RailView<'a>>,
 }
 impl<'a> StaticScene<'a> {
     ///82C20728/82764AB0: caller-sized lines, poolmask7, facing3, no mesh or
@@ -120,7 +122,7 @@ impl<'a> StaticScene<'a> {
         let world = world.into();
         let metadata = world.map.query_metadata()?;
         let props = world.props.and_then(|props| props.query_metadata().ok().map(|metadata| (props, metadata)));
-        Ok(Self { world: world.map, metadata, props, vehicles: world.vehicles })
+        Ok(Self { world: world.map, metadata, props, vehicles: world.vehicles, rails: world.rails })
     }
     /// The worlds that answer `pool`: the map's meshes of that pool, then for pool 2 the prop world's (tagged Ground
     /// there). Earlier sources win ties (`8276EE88`).
@@ -366,7 +368,7 @@ impl StaticScene<'_> {
                     .madd(1.1, input.right[i].abs() * 0.037500001),
             )
         });
-        self.metadata
+        let mut edges: Vec<[Vector; 2]> = self.metadata
             .static_edges
             .iter()
             .filter(|edge| {
@@ -376,7 +378,12 @@ impl StaticScene<'_> {
             })
             .take(40)
             .map(|edge| [lanes(edge.start), lanes(edge.end)])
-            .collect()
+            .collect();
+        if let Some(rails) = &self.rails {
+            let bound = |sign: f32| std::array::from_fn(|i| center[i] + sign * extent[i]);
+            edges.extend(rails.beyond_map(bound(-1.0), bound(1.0), 40 - edges.len()).into_iter().map(|(a, b)| [vector4(a), vector4(b)]));
+        }
+        edges
     }
 }
 fn vector4(v: [f32; 3]) -> Vector {

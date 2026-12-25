@@ -28,6 +28,9 @@ pub(crate) struct CameraRuntime {
     /// Native message order, including End followed by Begin in one graph tick.
     /// The simulation schedule drains these after advance.
     pub simulation_rate_requests: Vec<SimulationRateRequest>,
+    /// The presentation sim controller's rate (SetSimRate), posted every frame while set (8256E4F0); applied with
+    /// the camera's, unlogged.
+    pub presentation_rate_requests: Vec<SimulationRateRequest>,
     pub manual_cam: ManualCam,
     pub manual_cam_settings: ManualCamSettings,
     /// Game Settings > Control > offboard X / Y axis (settings +193 / +192): retail's camera config +24 / +25,
@@ -72,12 +75,15 @@ impl CameraRuntime {
             trajectories: core::array::from_fn(|_| TrajectoryResult::new()), frame: None,
             latest_subject: None,
             simulation_rate_requests: Vec::new(),
+            presentation_rate_requests: Vec::new(),
             manual_cam: ManualCam::default(),
             manual_cam_settings: settings::manual_cam_settings(&data)?,
             invert_look: [false; 2],
             water: Default::default(),
-            // skate_vita: the reference's default Camera Angle, High (graph type 1, camera/angle.rs).
-            camera_type: 1,
+            // The reference's default Camera Angle (camera/angle.rs at 06f27a5c): Low, graph type 0, as a new retail
+            // profile (reset 824FFAB0 writes 0 to settings +0xBC; 8260D968 reads 0 as ID_GAMESETTINGS_CAMERA_LOW).
+            // The game sets its own (`Session::set_camera_type`).
+            camera_type: 0,
             tuning_generation: 0, reselect_shot: false })
     }
 
@@ -124,7 +130,7 @@ impl CameraRuntime {
     }
 
     pub fn advance(&mut self, dt: f32, snapshot: CameraSubjectSnapshot,
-        world: &BoardWorld, query_gravity: [f32; 4], environment: &CameraGraphEnvironment,
+        world: &BoardWorld, placed: Option<super::world_query::PlacedGround>, query_gravity: [f32; 4], environment: &CameraGraphEnvironment,
         moving: &mut impl MovingObstacleProvider,
         // Water surface while the skater is in a water bail (camera/water.rs).
         water: Option<f32>) -> Result<CameraFrame, String> {
@@ -150,9 +156,9 @@ impl CameraRuntime {
         }
         let [a, b, c] = &mut self.trajectories;
         let mut trajectories = [a, b, c].map(|result| CameraTrajectory {
-            world, gravity: query_gravity, result,
+            world, placed, gravity: query_gravity, result,
         });
-        let mut collision = CameraCollision::new(world);
+        let mut collision = CameraCollision::new(world, placed);
         let frame = self.manager.update(dt, &mut subject, self.settings,
             [&self.shakes[0], &self.shakes[1]], &mut trajectories, moving, &mut collision)?;
         if let Some(error) = collision.error { return Err(error); }

@@ -18,6 +18,37 @@ use crate::packs::{DISTRICT, DISTRICT_GENERATION, DistrictView};
 
 /// Textures kept on the GPU (the least recently used go first).
 const TEXTURE_BUDGET: usize = 56 << 20;
+/// GPU memory (vitaGL's VRAM pool) kept free for everything else: the skaters' looks, a cutscene's cast, the menus'
+/// and challenge screens' textures. With the pool at 0 (a pro intro's cast, then the challenge screens, beside
+/// DownTown's tiles) vitaGL's later buffers failed and stray triangles flashed on screen.
+/// (10 MiB until the pause menu's 2 MB picture of the world got a block of its own.)
+const VRAM_RESERVE: usize = 8 << 20;
+
+/// The least the district's textures are trimmed to for the reserve: below it the ground draws without its textures
+/// (a restarted challenge's tiles, 6 MiB of textures beside 30 MiB of meshes).
+const TEXTURE_FLOOR: usize = 20 << 20;
+
+/// The district's texture budget for `held` bytes of textures with `free` bytes left in vitaGL's VRAM pool:
+/// [`TEXTURE_BUDGET`], less what the pool lacks of [`VRAM_RESERVE`].
+fn texture_budget(held: usize, free: usize) -> usize {
+    if free < VRAM_RESERVE {
+        return TEXTURE_BUDGET.min(held.saturating_sub(VRAM_RESERVE - free).max(TEXTURE_FLOOR));
+    }
+    TEXTURE_BUDGET
+}
+
+/// The free VRAM is asked of vitaGL every this many plans: the query walks the pool's allocations (2 ms after a
+/// load, 6 ms a few minutes in, on the device), so asking on every plan made a late frame of one frame in four.
+const FREE_EVERY: u32 = 15;
+
+/// Free bytes in vitaGL's VRAM pool.
+fn free_vram() -> usize {
+    #[cfg(target_os = "vita")]
+    return unsafe { vita_render::vgl::vglMemFree(0) };
+    #[cfg(not(target_os = "vita"))]
+    usize::MAX
+}
+
 /// Tiles are dropped this far (m) beyond the drawing radius.
 const KEEP: f32 = 50.0;
 /// Time the main thread spends uploading per frame.
@@ -119,6 +150,8 @@ pub struct Streamer {
     /// The slowest frame's drops and the rest of the frame's work (wanted list, loader state), for the log.
     slowest_drops: Duration,
     slowest_rest: Duration,
+    /// The last free-VRAM query: (free bytes, the district's bytes then, plans since).
+    free_vram: Option<(usize, usize, u32)>,
     failure: Option<String>,
     frame: u64,
     started: Instant,
@@ -144,7 +177,7 @@ pub struct Streamer {
 
 impl Default for Streamer {
     fn default() -> Self {
-        Self { generation: u64::MAX, view: None, loader: None, uploaded: (0, 0), tasks: Default::default(), slowest: Duration::ZERO, slowest_drops: Duration::ZERO, slowest_rest: Duration::ZERO, failure: None, frame: 0, started: Instant::now(), coverage: [Coverage::default(); 3], last_eye: None, velocity: Vec3::ZERO, look_ahead: true, lean: true, wanted: Vec::new(), hole_frames: [0; 3], wait_frames: 0, max_waits: 0 }
+        Self { generation: u64::MAX, view: None, loader: None, uploaded: (0, 0), tasks: Default::default(), slowest: Duration::ZERO, slowest_drops: Duration::ZERO, slowest_rest: Duration::ZERO, failure: None, frame: 0, started: Instant::now(), coverage: [Coverage::default(); 3], last_eye: None, velocity: Vec3::ZERO, look_ahead: true, lean: true, wanted: Vec::new(), hole_frames: [0; 3], wait_frames: 0, max_waits: 0, free_vram: None }
     }
 }
 
@@ -174,6 +207,11 @@ impl Streamer {
         self.view.is_some()
     }
 
+    /// The ground around the player is there (always, in a park loaded whole).
+    pub fn settled(&self) -> bool {
+        !self.active() || (self.coverage[0].wanted > 0 && self.coverage[..2].iter().all(|c| c.holes == 0))
+    }
+
     /// Drops every tile and texture and starts the district again on the next frame (the streaming benchmark: each
     /// leg starts from nothing).
     #[cfg_attr(not(feature = "stream-bench"), allow(dead_code))]
@@ -198,6 +236,7 @@ impl Streamer {
 
     /// The district of `generation` replaces the one open.
     fn apply_generation(&mut self, scene: &mut Scene, generation: u64) {
+        self.free_vram = None;
         self.generation = generation;
         self.stop();
         // Uploads queued for the previous district (or start) go with it.
@@ -333,7 +372,7 @@ impl Streamer {
                     let far = d > RADIUS + KEEP;
                     let stale_near = lod == 0 && d > LOD_RANGES[1] && want.get(&tile).is_none_or(|&w| w > 0 && gpu.has_tile(tile, w));
                     let replaced = !self.lean && want.get(&tile).is_some_and(|&w| w != lod && gpu.has_tile(tile, w));
-                    (far || (if self.lean { stale_near } else { replaced })).then_some((d, tile, lod))
+                    (far || replaced || self.lean && stale_near).then_some((d, tile, lod))
                 })
                 .collect();
             drops.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -343,7 +382,14 @@ impl Streamer {
                     break;
                 }
             }
-            gpu.trim_textures(TEXTURE_BUDGET);
+            // Between two queries the free VRAM is estimated from what the district has uploaded and freed since.
+            let district = gpu.mesh_bytes + gpu.texture_bytes;
+            let (free, then, age) = match self.free_vram {
+                Some((free, then, age)) if age < FREE_EVERY => (free, then, age),
+                _ => (free_vram(), district, 0),
+            };
+            self.free_vram = Some((free, then, age + 1));
+            gpu.trim_textures(texture_budget(gpu.texture_bytes, free.saturating_add(then).saturating_sub(district)));
         }
         let drops_took = drops_started.elapsed();
 
@@ -463,6 +509,12 @@ fn spawn_loader(view: Arc<DistrictView>) -> Loader {
                 continue;
             };
             let result = load(&view, tile, lod, partner, &resident, &mut sent);
+            // No memory for this read now (the heap is nearly full): not a failure of the stream; try again shortly.
+            if matches!(&result, Err(e) if e.starts_with("out of memory")) {
+                println!("district stream: {}", result.as_ref().err().map_or("", String::as_str));
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             if let Ok(l) = &result {
                 in_flight.extend(l.levels.iter().map(|(lod, _)| (tile, *lod)));
             }

@@ -25,17 +25,41 @@ The rear touch zones and the front touch zones can be turned off, and the d-pad 
 
 ## Menus
 
-D-pad up/down moves, left/right changes a value, Cross chooses, Circle goes back.
+The menus are the game's own. The d-pad moves between tabs and rows, Cross chooses, Circle goes back.
 
-**Main menu:** Skate, Park (Course, StartPark, MegaPark, BlackBoxPark, IndustrialSkatePark, DownTownSkatePark, MaloofMoneyCup, SkateSchool), Difficulty (Easy, Normal, Hardcore), Controls, Stick calibration, Settings, Quit. A park marked `*` loads when you press Skate.
+**Main menu:** *Main* tab: Skate, Challenge Map, Parks, Districts, Training (Skate School and the test course), Quit. *Learn* tab: Trick Guide, Controls, Stick calibration. *Options* tab: Game Settings. The DLC maps you baked are in the Challenge Map and in the lists.
 
-**Pause menu (Start while skating):** Resume, Respawn (back to the park's spawn), Replay Editor (the instant replay or a saved replay), Park (choose, then press Cross to load it), Difficulty (applies at once), Controls, Settings, Main menu, Quit.
+**Pause menu (Start while skating):**
 
-**Settings:** rear touch as LB/RB, d-pad left/right as LB/RB, front touch as L3/R3, volume (0 to 10), debug overlay. Saved on every change in `ux0:data/SKATEVITA/settings.bin`.
+- *Main*: the Challenge Map, Edit Skaters (your team, its looks, the shops, new teammates), the career profile, Call Skater and Free Play. During a challenge, Restart Challenge and Quit Challenge come first. In Free Play the career rests: you pick who to skate as, and Resume Career goes back.
+- *Create*: the Replay Editor, skate.Park, and Save Park inside a park.
+- *Learn*: the Trick Guide, On Screen Help, Controls, Stick calibration.
+- *Options*: Game Settings, the Music Player, Extras, New Career (starts over from the beginning: progress, unlocked items, stats, names and skaters are reset; saved parks and settings stay), Quit.
 
-**Physics** (Skate menu and the main/pause menus): *Fast* (default) solves the board and body with 25 constraint iterations, *Retail* with the game's 50. Retail is the exact retail behaviour (the wheels settle a little less and the pop is about 1 cm higher) but its slowest ticks do not fit the Vita's 60 Hz budget, so the game can slow down in places. Both are checked bit for bit against the reference.
+**Cheat codes:** *Options*, Extras, Enter Cheat Code. All in lower case:
 
-**Audio** (Options menu, Settings on the plain menus): *Retail* (default) plays the game's own board sounds from `sound.pak` (vita-bake audio): about 50 MB of memory, with the game's own packs read from the memory card to make room; with `ambience.pak` and `world.pak` also uploaded it plays the world around you too (the ambience of each area with its transitions, local sounds near equipment, trees and crowds, and the reverb of the place you are in), streamed from the card. *Synth* plays the light procedural sounds instead, and they are what plays when `sound.pak` is missing. The retail sounds load a few seconds after launch (or at once when chosen); back to Synth mutes them, and their memory is freed at the next launch.
+| Code | What it does | Where |
+| --- | --- | --- |
+| `miniskaters` | Small skaters with big heads, hands and feet; enter it again to turn it off | Free Play |
+| `mcfly` | Hoverboards: no trucks, no wheels; enter it again to turn it off | Free Play |
+| `zombie` | Zombie pedestrians chase you; enter it again to turn it off | Free Play |
+| `streetsweeper` | Every object you moved goes back to its place | Anywhere |
+| `deadspacetoo` | Unlocks Isaac Clarke for Free Play | Anywhere |
+| `dontbesomayo` | Accepted, but its clothes are not in the game's files, and the Miracle Whip objects are open already | Anywhere |
+
+`miniskaters` and `mcfly` also end when you leave Free Play, as in the original game.
+
+**Challenge Map:** pick a challenge to read its goals, then Sign Up (go there and start) or Teleport. The map, the minimap and the signs in the world show the challenges your career has opened. Finished ones are in the map's Completed tab and can be played again. The Own the Spot challenges open when you skate into them, after your first billboard photo.
+
+**Game Settings** has the game's own rows plus three screens for the Vita: *Vita controls* (rear touch as LB/RB, d-pad left/right as LB/RB, front touch as L3/R3), *World* (traffic, pedestrians, AI skaters, physics, the Object Dropper's options, all customisation unlocked) and *Vita system* (board sounds, prop sounds, skater shadow, debug overlay, menu style). Saved on every change in `ux0:data/SKATEVITA/settings.bin`. If the menu packs are missing, a plain text menu with fewer rows takes over.
+
+**Your own music:** put MP3 files in `ux0:data/SKATEVITA/music/` (folders inside it too; up to 500 songs) and start the game. New songs play first and switch the Music Player to its Playlist Mode. They are at the top of the Music Player's list, where each can be turned off or picked. *Game Settings > Audio > My music*: *With the game's songs* (default), *Only my music*, *Off*. Interactive Mode is the game's own area and race music, without them. Names come from the MP3 tags, else from the file name (`Artist - Song.mp3`). Loud songs are brought down to the game's level. The game remembers the songs it knows in `music-list.txt`.
+
+**Skater shadow** (Game Settings > Vita system): your skater and board cast a shadow on the ground, ramps and objects near them (*On* by default). It costs a little drawing time and about half a megabyte of graphics memory; turn it off if a place feels slower. Other skaters, pedestrians and cars have none.
+
+**Physics** (Game Settings > World): *Fast* (default) solves the board and body with 25 constraint iterations, *Retail* with the game's 50. Retail is the exact retail behaviour (the wheels settle a little less and the pop is about 1 cm higher) but its slowest ticks do not fit the Vita's 60 Hz budget, so the game can slow down in places. Both are checked bit for bit against the reference.
+
+**Board sounds** (Game Settings > Vita system): *Retail* (default) plays the game's own board sounds from `sound.pak` (vita-bake audio): about 50 MB of memory, with the game's own packs read from the memory card to make room; with `ambience.pak` and `world.pak` also uploaded it plays the world around you too (the ambience of each area with its transitions, local sounds near equipment, trees and crowds, and the reverb of the place you are in), streamed from the card. *Synth* plays the light procedural sounds instead, and they are what plays when `sound.pak` is missing. The retail sounds load a few seconds after launch (or at once when chosen); back to Synth mutes them, and their memory is freed at the next launch.
 
 **Stick calibration:** the raw and converted stick positions, the magnitude reached in each of 32 directions (every direction should reach OK, converted magnitude 0.95 or more), the touch zones, the Xbox buttons being sent and the tricks recognized. Start goes back.
 

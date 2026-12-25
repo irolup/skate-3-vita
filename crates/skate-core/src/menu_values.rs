@@ -9,7 +9,7 @@
 use crate::madd::Madd as _;
 use crate::menus::SettingValue;
 
-/// A Left / Right press on a settings row (serialisable by name).
+/// A Left / Right press on a settings row (serializable by name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
     Left,
@@ -127,12 +127,12 @@ pub fn number(value: &SettingValue) -> f64 {
 }
 
 /// Retail's rule for a Game Settings row, by string id. `None` = the row is not a value
-/// row or its rule is not decoded yet (it stays greyed until something binds a rule).
+/// row or its rule is not decoded yet (it stays grayed until something binds a rule).
 ///
 /// Labels and offsets ([code] sub_8260C258 / sub_8260D968, settings object
 /// `[[0x83067060] + 28]`): 11 Camera Angle +188 (0 LOW, 1 HIGH); 12 / 13 offboard axis
 /// +192 / +193 (NORMAL, INVERTED); 14 Subtitles +157, 15 Minimap +158, 16 HUD +164 (then
-/// applied by sub_824AD2F0 / sub_825DA2A0), 17 Camera manual +165, 19 Vibration +163
+/// applied by sub_825DA2A0 to the front-end object of sub_824AD2F0), 17 Camera manual +165, 19 Vibration +163
 /// (sub_8260DF40, a test rumble when switched on), 26 Transparency +195, 30..34 Skate Feed
 /// +196..+200 (OFF, ON); 24 Units +168 (METRIC, IMPERIAL); 28 Play Mode +180 cycles 3
 /// (sub_8260DE60, applied at once by sub_827D8450 outside an online session); 29 HOM mode
@@ -161,7 +161,7 @@ pub fn retail_rule(id: &str) -> Option<ValueRule> {
         | "ID_GAMESETTINGS_SKATEFEED_STATUS_MESSAGE" => ValueRule::toggle(OFF, ON),
         "ID_GAMESETTINGS_UNITS_TOGGLE" => ValueRule::toggle("ID_GAMESETTINGS_UNITS_METRIC", "ID_GAMESETTINGS_UNITS_IMPERIAL"),
         // Labels: sub_825E7648 maps 0..4 (values above 4 show nothing); the rule cycles 0..2,
-        // Motorized (3) and the test slot (4, our Custom) are only labelled.
+        // Motorized (3) and the test slot (4, our Custom) are only labeled.
         "ID_GAMESETTINGS_DIFFICULTY_OPTIONS" => ValueRule::Cycle {
             count: 3,
             labels: ["EASY", "NORMAL", "HARDCORE", "MOTORIZED", "TEST"].map(|l| format!("ID_GAMESETTINGS_DIFFICULTY_{l}")).to_vec(),
@@ -189,10 +189,12 @@ pub fn retail_default(id: &str) -> Option<SettingValue> {
         | "ID_GAMESETTINGS_SKATEFEED_INCOMING_MESSAGE"
         | "ID_GAMESETTINGS_SKATEFEED_OUTGOING_MESSAGE"
         | "ID_GAMESETTINGS_SKATEFEED_STATUS_MESSAGE"
-        | "ID_GAMESETTINGS_DIFFICULTY_OPTIONS" => SettingValue::Int(1),
+        | "ID_GAMESETTINGS_DIFFICULTY_OPTIONS"
+        // Units +168: the reset writes 1 (Imperial) and only a PAL console switches it to Metric (research b1008); the
+        // disc's movies are the NTSC versions.
+        | "ID_GAMESETTINGS_UNITS_TOGGLE" => SettingValue::Int(1),
         "ID_GAMESETTINGS_SUBTITLE_TOGGLE"
         | "ID_GAMESETTINGS_CAM_MAN_TOGGLE"
-        | "ID_GAMESETTINGS_UNITS_TOGGLE"
         | "ID_GAMESETTINGS_HOM_MODE_OPTIONS"
         | "ID_GAMESETTINGS_CAMERA_ANGLE_TOGGLE"
         | "ID_GAMESETTINGS_OFFBOARD_Y_AXIS_TOGGLE"

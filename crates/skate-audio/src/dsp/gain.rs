@@ -31,9 +31,7 @@ impl Gain {
         if step == 0.0 {
             if start != 1.0 {
                 for ch in channels.iter_mut() {
-                    for s in ch.iter_mut() {
-                        *s *= start;
-                    }
+                    skate_audio_fma::mix::scale(ch, start);
                 }
             }
         } else {

@@ -50,6 +50,14 @@ impl<'a> Reader<'a> {
             )),
         }
     }
+    /// skate_vita (Phase 5 C5): a reader over bytes without a header, from `at` (a section of a record kept on its own).
+    pub fn raw(bytes: &'a [u8], at: usize) -> Self {
+        Self { bytes, at }
+    }
+    /// Where the next read starts.
+    pub fn position(&self) -> usize {
+        self.at
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
             .at

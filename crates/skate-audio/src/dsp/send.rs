@@ -50,16 +50,16 @@ impl Send {
             let out = &mut bus[d];
             if from == to {
                 let level = g * to;
-                for (o, &x) in out.iter_mut().zip(input.iter()) {
-                    *o += level * x;
-                }
+                skate_audio_fma::mix::mix(out, input, level);
             } else {
                 let start = g * from;
                 let step = g * (to - from) * RAMP_STEP;
                 let flat = start + 64.0 * step;
-                for (k, (o, &x)) in out.iter_mut().zip(input.iter()).enumerate() {
-                    *o += if k < 64 { start + k as f32 * step } else { flat } * x;
+                let n = out.len().min(input.len()).min(64);
+                for (k, (o, &x)) in out.iter_mut().zip(input.iter()).take(n).enumerate() {
+                    *o += (start + k as f32 * step) * x;
                 }
+                skate_audio_fma::mix::mix(&mut out[n..], input.get(n..).unwrap_or(&[]), flat);
             }
             if let Some(&x) = input.last() {
                 self.last[d] += g * to * x;

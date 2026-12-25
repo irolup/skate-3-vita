@@ -1,0 +1,7 @@
+// skate vita shadow picture: 1 where the skater covers the sun. The border stays empty: outside the picture the world
+// reads its edge.
+float4 main(float2 vPlace : TEXCOORD0) : COLOR {
+	float2 a = step(abs(vPlace), float2(0.98f, 0.98f));
+	float c = a.x * a.y;
+	return float4(c, c, c, 1.0f);
+}

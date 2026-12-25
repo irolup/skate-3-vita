@@ -9,7 +9,8 @@ use vita_pack::district::{GREY_LIGHTMAP, NO_TEXTURE, TileMesh};
 use vita_pack::map::{LIGHTMAP_UV, POSITION, STRIDE, UV};
 use vita_pack::texture::Texture;
 
-use crate::scene::{ParkProgram, attributes, buffer, frustum, upload_texture, visible};
+use crate::scene::{attributes, buffer, frustum, upload_texture, visible};
+use crate::shadow::Receivers;
 use crate::vgl::*;
 
 /// A tile is drawn at level 0 up to this distance (m), then level 1, then level 2.
@@ -24,6 +25,9 @@ pub const SMALL: f32 = 0.010;
 /// far level's draws are that small (signs, trims, clutter) and the draw count is what bounds the frame (DownTown's
 /// dense streets: about a fifth of the draws; owner, 2026-10-27).
 pub const FAR_MIN_TRIANGLES: u32 = 64;
+/// The skater's shadow is looked for in the tiles within this distance of the camera: a cutscene's or a replay's camera
+/// farther than that shows a shadow a few pixels wide.
+pub const SHADOW_RANGE: f32 = 40.0;
 /// Fog start and end (m).
 pub const FOG: [f32; 2] = [150.0, 235.0];
 
@@ -59,6 +63,8 @@ pub struct DistrictGpu {
     /// Levels being uploaded one mesh at a time: drawn once finished.
     building: HashMap<((i32, i32), usize), Vec<MeshGpu>>,
     textures: HashMap<u32, TextureGpu>,
+    /// Pictures shown in place of a texture (the career photos on the billboards, CP2): uploaded instead of it.
+    overrides: HashMap<u32, Texture>,
     /// Texture of far levels that have no lightmap: a mid grey.
     grey: GLuint,
     frame: u64,
@@ -71,7 +77,7 @@ pub struct DistrictGpu {
 impl DistrictGpu {
     pub fn new(tile_size: f32, horizon: [f32; 3], scale: f32) -> Self {
         let grey = upload_texture(&Texture { width: 1, height: 1, format: vita_pack::texture::Format::Rgba8, mips: vec![vec![150, 150, 150, 255]] });
-        Self { tile_size, horizon, scale, tiles: HashMap::new(), building: HashMap::new(), textures: HashMap::new(), grey, frame: 0, mesh_bytes: 0, texture_bytes: 0, texture_waits: 0 }
+        Self { tile_size, horizon, scale, tiles: HashMap::new(), building: HashMap::new(), textures: HashMap::new(), overrides: HashMap::new(), grey, frame: 0, mesh_bytes: 0, texture_bytes: 0, texture_waits: 0 }
     }
 
     /// The exposure scale the tiles are drawn with (the props in the district use it too).
@@ -176,9 +182,29 @@ impl DistrictGpu {
         if self.textures.contains_key(&id) {
             return;
         }
+        let t = self.overrides.get(&id).unwrap_or(t);
         let bytes = t.bytes();
         self.texture_bytes += bytes;
         self.textures.insert(id, TextureGpu { id: upload_texture(t), bytes, used: self.frame });
+    }
+
+    /// Shows `picture` in place of texture `id` (None: the pack's own again). A resident copy goes; the streamer
+    /// uploads it again with the new picture when a tile wants it.
+    pub fn set_override(&mut self, id: u32, picture: Option<Texture>) {
+        match picture {
+            Some(p) => {
+                self.overrides.insert(id, p);
+            }
+            None => {
+                if self.overrides.remove(&id).is_none() {
+                    return;
+                }
+            }
+        }
+        if let Some(t) = self.textures.remove(&id) {
+            unsafe { glDeleteTextures(1, &t.id) };
+            self.texture_bytes -= t.bytes;
+        }
     }
 
     /// Frees the least recently used textures (not used in the last 30 frames) until `budget` bytes remain.
@@ -215,9 +241,10 @@ impl DistrictGpu {
         (dx * dx + dz * dz).sqrt()
     }
 
-    /// Draws every tile within `RADIUS`: opaque draws of all tiles, then the alpha-tested ones.
+    /// Draws every tile within `RADIUS`: opaque draws of all tiles, then the alpha-tested ones, and the draws the
+    /// skater's shadow reaches after each.
     /// Returns (submitted, culled).
-    pub fn draw(&mut self, opaque: &ParkProgram, masked: &ParkProgram, white: GLuint, view_proj: &glam::Mat4, eye: Vec3) -> (u32, u32) {
+    pub fn draw(&mut self, programs: &Receivers, white: GLuint, view_proj: &glam::Mat4, eye: Vec3) -> (u32, u32) {
         self.frame += 1;
         self.texture_waits = 0;
         let planes: [Vec4; 6] = frustum(view_proj);
@@ -227,9 +254,11 @@ impl DistrictGpu {
         let (mut submitted, mut culled) = (0, 0);
         unsafe {
             glDisable(GL_CULL_FACE);
-            for pass_masked in [false, true] {
-                let p = if pass_masked { masked } else { opaque };
+            let passes = [(false, false), (false, true), (true, false), (true, true)];
+            for &(pass_masked, pass_reached) in passes.iter().filter(|p| !p.1 || programs.shadowed.is_some()) {
+                let p = programs.program(pass_masked, pass_reached);
                 glUseProgram(p.program.id);
+                programs.start(p);
                 glUniformMatrix4fv(p.viewproj, 1, GL_FALSE, vp.as_ptr());
                 glUniform3f(p.eye, eye.x, eye.y, eye.z);
                 glUniform2f(p.fog, FOG[0], FOG[1]);
@@ -241,6 +270,11 @@ impl DistrictGpu {
                 let mut last_tint = [f32::NAN; 4];
                 let mut last_cutoff = f32::NAN;
                 for &(tile, distance) in &tiles {
+                    // The skater is in the tiles nearest the camera or one next to them.
+                    let near = programs.shadowed.is_some() && distance < SHADOW_RANGE;
+                    if pass_reached && !near {
+                        break;
+                    }
                     let Some(lod) = self.level(tile, distance) else { continue };
                     let frame = self.frame;
                     let grey = self.grey;
@@ -252,7 +286,10 @@ impl DistrictGpu {
                                 continue;
                             }
                             if !visible(&planes, d.min, d.max) {
-                                culled += 1;
+                                culled += u32::from(!pass_reached);
+                                continue;
+                            }
+                            if near && programs.reached(d.min, d.max) != pass_reached {
                                 continue;
                             }
                             if distance >= LOD_RANGES[1] && d.index_count / 3 <= FAR_MIN_TRIANGLES {

@@ -57,7 +57,9 @@ impl Keyboard {
         p.maxTextLength = max_len.clamp(1, MAX_LEN) as u32;
         p.initialText = input;
         p.inputTextBuffer = input;
-        if unsafe { sceImeDialogInit(&b.param) } < 0 {
+        let r = unsafe { sceImeDialogInit(&b.param) };
+        if r < 0 {
+            println!("IME sceImeDialogInit failed: {r:#x}");
             return false;
         }
         self.buffers = Some(b);

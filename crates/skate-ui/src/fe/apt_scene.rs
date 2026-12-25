@@ -1,7 +1,7 @@
 //! Retained movie traversal. All geometry and glyphs come from the owned APT.
 //!
 //! Shapes are the retail GEO units (pre-tessellated, one render type each; doc 31 "Milestone 4"):
-//! `solid` units draw their unit colour, `texture_clamped` / `texture_wrapped` units sample the
+//! `solid` units draw their unit color, `texture_clamped` / `texture_wrapped` units sample the
 //! bitmap character the unit names (GEO unit +0x14 -> bitmap character -> texture resource) with
 //! UVs from the unit's UV matrix (GEO unit +0x18, divided by the texture size at export). The
 //! texture a unit draws with comes from a `ShapeSource`, so menus can resolve imported shapes and
@@ -59,7 +59,7 @@ pub trait ShapeSource {
     fn texture(&self, _character: i32, shape: &Shape) -> String {
         shape.texture.as_ref().map_or_else(String::new, |t| t.rgba.clone())
     }
-    /// Retail unit colour rule (825D5580: unit colour * multiply + add as one colour, skip at
+    /// Retail unit color rule (825D5580: unit color * multiply + add as one color, skip at
     /// alpha <= 0). The HUD keeps its earlier `texel * multiply + add` until it is checked in game.
     fn retail_unit_colour(&self) -> bool {
         false
@@ -72,7 +72,7 @@ impl ShapeSource for Shapes {
 }
 #[derive(Clone)]
 pub struct Draw {
-    /// Texture key ("" for solid units: draw the colour only).
+    /// Texture key ("" for solid units: draw the color only).
     pub texture: String,
     pub vertices: Vec<Vertex>,
     pub multiply: [f32; 4],
@@ -104,7 +104,7 @@ pub fn draw(movie: &Movie, vm: &Vm, shapes: &dyn ShapeSource) -> Result<Vec<Draw
 }
 pub const IDENTITY: [f32; 6] = [1., 0., 0., 1., 0., 0.];
 /// Draws a movie whose root sits under `parent` (a movie loaded into a clip of another movie on the
-/// front-end stage), with the parent's colour transform.
+/// front-end stage), with the parent's color transform.
 pub fn draw_from(
     movie: &Movie,
     vm: &Vm,
@@ -133,13 +133,10 @@ fn visit(
     let instance = &movie.instances[&id];
     let matrix = compose(parent, crate::fe::apt_movie::clip_matrix(movie, vm, id));
     if matrix.iter().any(|x| !x.is_finite()) {
-        return Err(format!(
-            "Nonfinite HUD transform on character {} ({} _x {} _y {})",
-            instance.character,
-            instance.placement.as_ref().map_or("", |p| p.name.as_str()),
-            vm.get(id, "_x").text(),
-            vm.get(id, "_y").text()
-        ));
+        // skate_vita (Phase 5 C6): a clip whose script math went non-finite (the reward summary's progress bar divides by
+        // next minus previous milestone, both 0 before the career's first gate) draws nothing, as a degenerate matrix
+        // does on the console; it no longer stops the whole front end.
+        return Ok(());
     }
     let color = instance
         .placement
@@ -227,7 +224,7 @@ fn visit(
                 continue;
             }
             let (unit_multiply, unit_add) = if shapes.retail_unit_colour() {
-                // Retail draw 825D5580: colour = unit colour * cxform multiply + add, one colour
+                // Retail draw 825D5580: color = unit color * cxform multiply + add, one color
                 // for the whole unit (TheSimpleDraw sub_82805368); nothing drawn when its alpha <= 0.
                 let colour: [f32; 4] = std::array::from_fn(|i| shape.color[i].mul_add(multiply[i], add[i]));
                 if colour[3] <= 0. {
@@ -428,7 +425,9 @@ fn inline_buttons(value: &str) -> Vec<Inline<'_>> {
         if start > 0 {
             out.push(Inline::Text(&rest[..start]));
         }
-        out.push(Inline::Button(&rest[start + 3..start + len]));
+        // A `~` before the name is dropped (upstream `button_tags`): `<B:~B_hud>` is the B button.
+        let name = &rest[start + 3..start + len];
+        out.push(Inline::Button(name.strip_prefix('~').unwrap_or(name)));
         rest = &rest[start + len + 1..];
     }
     if !rest.is_empty() {
@@ -445,6 +444,7 @@ fn inline_buttons_split_the_language_tokens() {
         vec![Inline::Button("X_hud"), Inline::Text(" New object "), Inline::Button("Y_hud"), Inline::Text(" Delete")]
     );
     assert_eq!(inline_buttons("Back"), vec![Inline::Text("Back")]);
+    assert_eq!(inline_buttons("<B:~A_hud>"), vec![Inline::Button("A_hud")]);
 }
 
 /// Texture key of the MapRenderComponent placeholder draw (three transformed points, expanded by the host).
@@ -461,7 +461,9 @@ pub(crate) const REPLAY_TIMELINE: &str = "replay-timeline/";    /// `label` lays
         let set = std::path::PathBuf::from(std::env::var_os("SKATE3_MENU_MOVIES").expect("SKATE3_MENU_MOVIES"));
         let json = |path: std::path::PathBuf| -> serde_json::Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
         let text = crate::fe::apt_text::SharedText::from_json(&json(set.join("shared.json"))).unwrap();
-        let hud = json(set.join("../session-marker/hud.json"));
+        let mut hud = json(set.join("../session-marker/hud.json"));
+        // As `vita-bake ui` packs it: without the Place Photographer face of the B row.
+        hud["meshes"].as_array_mut().unwrap().retain(|m| m["role"] != "photographer");
         let shadow = text.named("futura shadow").unwrap();
         for (font, x, mesh) in [(shadow, 158.0, 9), (shadow.foreground.as_deref().unwrap(), 159.0, 10)] {
             let laid = label(font, "Object Dropper", x, 141.0, 19.301_78);

@@ -63,14 +63,16 @@ pub struct MovieDecl {
 }
 impl MovieDecl {
     pub fn from_json(json: &serde_json::Value) -> Result<Self, String> {
-        let field = |name: &str| {
-            json.get(name)
-                .cloned()
-                .unwrap_or(serde_json::Value::Array(vec![]))
-        };
+        Self::with_exports(json, None)
+    }
+    /// skate_vita (memory): the fields read in place (upstream copies them, the characters with all their frames);
+    /// `exports` instead of the movie's own.
+    pub fn with_exports(json: &serde_json::Value, exports: Option<&serde_json::Value>) -> Result<Self, String> {
+        let none = serde_json::Value::Array(vec![]);
+        let field = |name: &str| json.get(name).unwrap_or(&none);
         Ok(MovieDecl {
-            imports: serde_json::from_value(field("imports")).map_err(|e| e.to_string())?,
-            exports: serde_json::from_value(field("exports")).map_err(|e| e.to_string())?,
+            imports: Vec::deserialize(field("imports")).map_err(|e| e.to_string())?,
+            exports: Vec::deserialize(exports.unwrap_or_else(|| field("exports"))).map_err(|e| e.to_string())?,
             // Either plain ids or the pipeline's character objects with an `id`.
             characters: field("characters")
                 .as_array()

@@ -406,6 +406,22 @@ fn floor_base_edges(points: &[[[f32; 3]; 3]], range: std::ops::Range<usize>, fla
     }
 }
 
+/// skate_vita: a quick hash for the weld's own grid keys (no outside input, no order read from the maps).
+#[derive(Default)]
+struct CellHasher(u64);
+impl std::hash::Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..b.len()].copy_from_slice(b);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+}
+
 /// Welded vertices and reconstructed edge features: docs/hails-additions/39-skatepark-layouts.md#code-reference-skate_worldrs
 fn welded_edge_features(
     triangles: &[[[f32; 3]; 3]],
@@ -414,7 +430,7 @@ fn welded_edge_features(
     welded_edge_features_within(triangles, reconstruct, None)
 }
 /// [`welded_edge_features`] with `merge` = a distance weld (a vertex joins the first earlier vertex within `merge`
-/// metres, in triangle order, so the result is deterministic): the fused park pieces (b478). A triangle whose corners
+/// meters, in triangle order, so the result is deterministic): the fused park pieces (b478). A triangle whose corners
 /// merge together has repeated vertex ids; its edges pair with nothing and the caller drops it.
 fn welded_edge_features_within(
     triangles: &[[[f32; 3]; 3]],
@@ -424,13 +440,19 @@ fn welded_edge_features_within(
     // Match the reference RW mesh compiler's 1 mm vertex welding and reversed
     // edge pairing. Triangle diagonals are adjacency, never authored ledges.
     let mut welded = HashMap::<[i64; 3], usize>::new();
-    let mut cells = HashMap::<[i64; 3], Vec<usize>>::new();
+    let mut cells = HashMap::<[i64; 3], Vec<usize>, std::hash::BuildHasherDefault<CellHasher>>::default();
+    // skate_vita (performance, exact): a point met before joins what it joined then (ids only grow, and it joins the
+    // smallest within reach), without the 27 cells: a mesh's points come about six times each.
+    let mut met = HashMap::<[u32; 3], usize, std::hash::BuildHasherDefault<CellHasher>>::default();
     let mut positions = Vec::<Vec3>::new();
     let mut vertices = Vec::new();
     let mut normals = Vec::new();
     for points in triangles {
         let ids = points.map(|p| {
             if let Some(merge) = merge {
+                if let Some(&id) = met.get(&p.map(f32::to_bits)) {
+                    return id;
+                }
                 let cell = p.map(|v| (f64::from(v) / f64::from(merge)).floor() as i64);
                 let point = Vec3::from_array(p);
                 let near = (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [x, y, z])))
@@ -439,12 +461,14 @@ fn welded_edge_features_within(
                     .copied()
                     .filter(|&id| positions[id].distance(point) <= merge)
                     .min();
-                return near.unwrap_or_else(|| {
+                let id = near.unwrap_or_else(|| {
                     let id = positions.len();
                     positions.push(point);
                     cells.entry(cell).or_default().push(id);
                     id
                 });
+                met.insert(p.map(f32::to_bits), id);
+                return id;
             }
             let inverse = 1.0 / f64::from(0.001_f32);
             let key = p.map(|v| (f64::from(v) * inverse).round() as i64);
@@ -1190,7 +1214,39 @@ struct PropTemplate {
 /// a triangle: DownTown's held just over 41,984 when doubling to 83,968 (11 MB) failed, 6 minutes into a ride.
 const STREAMED_TRIANGLES: usize = 84_000;
 
+/// One piece of a weld ([`PropCollisionLayer::weld`]): its shape at its pose, and the instance that takes the result.
+pub(crate) struct PlacedPiece<'a> {
+    pub instance: Option<usize>,
+    pub local: &'a [[Vector3; 3]],
+    pub native: &'a NativeFaces,
+    pub basis: [[f32; 3]; 3],
+    pub translation: Vector3,
+}
+
+/// The per-face data of a retail collision shape beside its triangles (empty: an item without a shape).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NativeFaces {
+    pub edges: Vec<Option<[u8; 3]>>,
+    pub surfaces: Vec<u32>,
+    pub fuse: Vec<FuseTag>,
+}
+
 impl PropTemplate {
+    /// A placed skate.Park piece (the Object Dropper's terrain): its edges as retail's fuser makes them, not the shape's
+    /// own codes. Retail welds the park's pieces into one mesh when the editor closes (`827762D0`), and its ground plane
+    /// pass joins a piece's foot to the floor; with the shape's codes every placed ramp, wall and cube had a hard lip
+    /// (24 Dec: 2.3 of 6.4 m/s lost at a ramp's foot, 0.14 in the stock park). The piece stands on its own base plane.
+    fn placed(local: Vec<[Vector3; 3]>, tags: Vec<u32>, edges: Vec<Option<[u8; 3]>>, fuse: &[FuseTag]) -> Result<Self, String> {
+        let points: Vec<[[f32; 3]; 3]> = local.iter().map(|t| t.map(|p| [p.x, p.y, p.z])).collect();
+        let (_, _, flags, cosines, dropped) = fused_edge_features(&points, &Default::default(), &vec![0; points.len()], fuse)?;
+        let mut template = Self::retail(local, tags, edges)?;
+        // What the fuser leaves out (a quad's second half, zero area) stays as the shape has it.
+        for i in (0..dropped.len()).filter(|&i| !dropped[i]) {
+            (template.flags[i], template.cosines[i]) = (flags[i], cosines[i]);
+        }
+        Ok(template)
+    }
+
     /// From a template's retail collision shape ([`PropShape`]): the native edge codes decoded
     /// per triangle (`portable_world`'s rule: a triangle without codes takes the welded features
     /// when any lacks them, the default ones otherwise); no base-plane edits (retail data).
@@ -1508,18 +1564,133 @@ impl PropCollisionLayer {
         basis: [[f32; 3]; 3],
         translation: Vector3,
     ) -> Result<usize, String> {
-        let local: Vec<[Vector3; 3]> = local
-            .into_iter()
-            .filter(|t| {
-                let [a, b, c] = t.map(|p| Vec3::new(p.x, p.y, p.z));
-                (b - a).cross(c - a).length_squared() > 0.
-            })
-            .collect();
-        if local.is_empty() {
+        self.add_instance_with(id, local, surface, &NativeFaces::default(), basis, translation)
+    }
+
+    /// [`Self::add_instance`] with the retail shape's own face data when `native` has it (a catalogue item: dropped or a
+    /// challenge's): its edge codes and per-face surfaces, as a map prop of the same template collides
+    /// ([`prop_layer_unbaked`]). With edges rebuilt from the triangles a challenge's ramp stopped the board at its lip.
+    pub fn add_instance_with(
+        &mut self,
+        id: u32,
+        local: Vec<[Vector3; 3]>,
+        surface: u32,
+        native: &NativeFaces,
+        basis: [[f32; 3]; 3],
+        translation: Vector3,
+    ) -> Result<usize, String> {
+        self.add_shaped_instance(id, local, surface, native, false, basis, translation)
+    }
+
+    /// [`Self::add_instance_with`] for a placed terrain piece ([`PropTemplate::placed`]).
+    pub fn add_piece(&mut self, id: u32, local: Vec<[Vector3; 3]>, surface: u32, native: &NativeFaces, basis: [[f32; 3]; 3], translation: Vector3) -> Result<usize, String> {
+        self.add_shaped_instance(id, local, surface, native, true, basis, translation)
+    }
+
+    /// Welds placed pieces that touch: one run of retail's fuser over all of `pieces` (posed), as its park has when the
+    /// editor closes (`827762D0`; the seams between them pair, walls standing back to back go). Alone, two pads side by
+    /// side stopped the board at their seam (24 Dec: 2.5 of 6.4 m/s). A piece without an instance is there for its
+    /// neighbours only (a stock piece beside them). `floors`: the heights the pieces stand at (the ground plane pass).
+    pub fn weld(&mut self, pieces: &[PlacedPiece<'_>], floors: &[f32]) -> Result<(), String> {
+        let mut rules = crate::park_layout::FuseRules::default();
+        rules.ground_planes = std::array::from_fn(|i| floors.get(i).map(|&d| crate::park_layout::FusePlane { d, ..crate::park_layout::DEFAULT_GROUND_PLANE }));
+        let whole = |t: &[Vector3; 3]| {
+            let [a, b, c] = t.map(|p| Vec3::new(p.x, p.y, p.z));
+            (b - a).cross(c - a).length_squared() > 0.
+        };
+        let (mut points, mut owner, mut tags, mut ranges, mut kept) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (k, p) in pieces.iter().enumerate() {
+            let start = points.len();
+            let b = p.basis;
+            let keep: Vec<usize> = (0..p.local.len()).filter(|&i| whole(&p.local[i])).collect();
+            let fuse = p.native.fuse.len() == p.local.len();
+            for &i in &keep {
+                points.push(p.local[i].map(|v| {
+                    [
+                        v.x * b[0][0] + v.y * b[1][0] + v.z * b[2][0] + p.translation.x,
+                        v.x * b[0][1] + v.y * b[1][1] + v.z * b[2][1] + p.translation.y,
+                        v.x * b[0][2] + v.y * b[1][2] + v.z * b[2][2] + p.translation.z,
+                    ]
+                }));
+                owner.push(k);
+                tags.push(if fuse { p.native.fuse[i] } else { FuseTag::default() });
+            }
+            ranges.push(start..points.len());
+            kept.push(keep);
+        }
+        let (_, _, flags, cosines, dropped) = fused_edge_features(&points, &rules, &owner, &tags)?;
+        let mut poses = Vec::new();
+        for ((p, range), keep) in pieces.iter().zip(ranges).zip(kept) {
+            let Some(instance) = p.instance else { continue };
+            if p.native.edges.len() != p.local.len() || p.native.surfaces.len() != p.local.len() {
+                continue;
+            }
+            let local = keep.iter().map(|&i| p.local[i]).collect();
+            let mut template = PropTemplate::retail(local, keep.iter().map(|&i| p.native.surfaces[i]).collect(), keep.iter().map(|&i| p.native.edges[i]).collect())?;
+            // A wall the fuser takes away: its rows keep their count (the slot's), as copies of a face on the piece's
+            // underside, which nothing reaches.
+            let under = range.clone().find(|&i| {
+                let [a, b, c] = points[i].map(Vec3::from_array);
+                !dropped[i] && (b - a).cross(c - a).try_normalize().is_some_and(|n| n.y < -0.99)
+            });
+            let mut local = template.local.to_vec();
+            for (k, i) in range.clone().enumerate() {
+                if !dropped[i] {
+                    (template.flags[k], template.cosines[k]) = (flags[i], cosines[i]);
+                } else if let Some(u) = under.filter(|_| !tags[i].second_half) {
+                    local[k] = template.local[u - range.start];
+                    template.tags[k] = template.tags[u - range.start];
+                    (template.flags[k], template.cosines[k]) = (flags[u], cosines[u]);
+                }
+            }
+            template.local = local.into();
+            let Some(entry) = self.instances.get(instance).filter(|e| e.range.is_empty() || e.range.len() == template.local.len()) else { continue };
+            let index = entry.template;
+            let entry = &mut std::sync::Arc::make_mut(&mut self.instances)[instance];
+            entry.local = template.local.clone();
+            entry.baked = None;
+            std::sync::Arc::make_mut(&mut self.templates)[index] = template;
+            poses.push((instance, Some((p.basis, p.translation))));
+        }
+        match self.rebake_many(&poses).into_iter().next() {
+            Some((instance, error)) => Err(format!("instance {instance}: {error}")),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_shaped_instance(
+        &mut self,
+        id: u32,
+        local: Vec<[Vector3; 3]>,
+        surface: u32,
+        native: &NativeFaces,
+        piece: bool,
+        basis: [[f32; 3]; 3],
+        translation: Vector3,
+    ) -> Result<usize, String> {
+        let whole = |t: &[Vector3; 3]| {
+            let [a, b, c] = t.map(|p| Vec3::new(p.x, p.y, p.z));
+            (b - a).cross(c - a).length_squared() > 0.
+        };
+        let keep: Vec<usize> = (0..local.len()).filter(|&i| whole(&local[i])).collect();
+        if keep.is_empty() {
             return Err("Prop instance has no valid triangles".into());
         }
-        let tags = vec![surface; local.len()];
-        let template = PropTemplate::new(local, tags)?;
+        let faces: Vec<[Vector3; 3]> = keep.iter().map(|&i| local[i]).collect();
+        let template = if native.edges.len() == local.len() && native.surfaces.len() == local.len() {
+            let surfaces = keep.iter().map(|&i| native.surfaces[i]).collect();
+            let edges = keep.iter().map(|&i| native.edges[i]).collect();
+            if piece {
+                let tags: Vec<FuseTag> = if native.fuse.len() == local.len() { keep.iter().map(|&i| native.fuse[i]).collect() } else { Vec::new() };
+                PropTemplate::placed(faces, surfaces, edges, &tags)?
+            } else {
+                PropTemplate::retail(faces, surfaces, edges)?
+            }
+        } else {
+            let tags = vec![surface; faces.len()];
+            PropTemplate::new(faces, tags)?
+        };
         let reuse = self
             .retired
             .iter()
@@ -1989,7 +2160,8 @@ pub(crate) fn load_types(
                     warn!("SKATE_PROP_TYPES: {map_name} template {template}: audio: {error}");
                     None
                 });
-                types.insert(template.clone(), DmoType { key: key.to_owned(), blocks, priority, audio });
+                let entity = crate::physics::prop_dynamics::dmo_type_entity(&collections, key);
+                types.insert(template.clone(), DmoType { key: key.to_owned(), blocks, priority, audio, entity });
             }
             Err(error) => warn!("SKATE_PROP_TYPES: {map_name} template {template}: {error}"),
         }

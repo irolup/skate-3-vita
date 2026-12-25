@@ -1,18 +1,5 @@
-//! ICE camera tracks (the cutscene Scene system's cameras, e.g. the Trick Guide demo's 21 ViewScene tracks in
-//! scene.big `data/scene/ice_000.bin`; parsed by `skate_data::ice_camera`). A track keys the camera elements of
-//! key group 0: EYE and LOOK (scene space, Z-up), DUTCH (roll), TANGENT_EYE / TANGENT_LOOK and LENS_LENGTH (mm).
-//!
-//! Sampling ports the TU3 segment setup sub_828F0BB0 and the tangent sub_828F0990: each element is a cubic Hermite
-//! per segment, `((a*u + b)*u + c)*u + d` with u the segment fraction, a = m0 + m1 - 2D, b = 3D - m1 - 2*m0, c = m0,
-//! d = p0, D = p1 - p0. The tangent at a segment end is the non-uniform Catmull-Rom tangent in the segment's own
-//! parameter, `D*dt_n/(dt+dt_n) + D_n*(dt/dt_n)*dt/(dt+dt_n)` with the neighbour segment n (previous for m0, next
-//! for m1; none at the track ends: D), scaled by the element's TANGENT value at that key. Each element names its
-//! spline switch and tangent element (descriptor +60 / +64, read live in the recomp): EYE, DUTCH and LENS_LENGTH use
-//! CUBIC_EYE (87) / TANGENT_EYE (7), LOOK uses CUBIC_LOOK (88) / TANGENT_LOOK (8). A switch is a per-segment value;
-//! when it is 0 the tangents are D (linear).
-//! Each segment also carries the eye and look space (SPACE_EYE / SPACE_LOOK, 89 / 90) and the followed object
-//! (AVATAR_EYE / AVATAR_LOOK, 91 / 92), applied by the scene player (sub_828F2C38 -> sub_828F36B0).
-//! Data-driven: tracks come from the disc; a mod can replace or add tracks by index, segment settings included.
+//! ICE camera tracks (Scene system cameras, e.g. the Trick Guide demo), sampled like 828F0BB0 / 828F0990.
+//! Sampling and element switches: docs/hails-additions/31-retail-menus.md#ice-camera-tracks
 
 /// sub_828F1E80: the film half-width (mm, 0x822F91F4) the lens is measured against.
 pub const FILM_HALF_WIDTH_MM: f32 = 15.96;
@@ -65,9 +52,15 @@ impl Default for CameraSegment {
 pub struct CameraTrack {
     /// Track length in seconds (record +12); retail fits it to the playing clip ("Fixing Camera Group length").
     pub length: f32,
+    /// The records (values per key); without `bounds` each is a key at its own `time`.
     pub keys: Vec<CameraKey>,
-    /// One per segment (keys - 1); missing entries take the defaults.
+    /// One per segment; missing entries take the defaults.
     pub segments: Vec<CameraSegment>,
+    /// Retail's segment layout (research b404, `IceLiteChannel_KeyTime` 82C87B28 / 82C87AD8): segment k spans
+    /// `bounds[k]..bounds[k + 1]` seconds and blends records `records[k]` and `records[k] + 1`. A hard key (a cut
+    /// inside the take) gives each side its own record. Empty: the keys' own times, one record per key.
+    pub bounds: Vec<f32>,
+    pub records: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,7 +89,7 @@ fn hermite(times: &[f32], value: impl Fn(usize) -> f32, scale: impl Fn(usize) ->
         return p0 + d * u;
     }
     let dt = times[s + 1] - times[s];
-    // sub_828F0990: neighbour segment n, its delta and duration.
+    // sub_828F0990: neighbor segment n, its delta and duration.
     let tangent = |n: Option<usize>| -> f32 {
         let Some(n) = n.filter(|n| n + 1 < times.len()) else { return d };
         let (dn, dtn) = (value(n + 1) - value(n), times[n + 1] - times[n]);
@@ -116,9 +109,40 @@ fn hermite(times: &[f32], value: impl Fn(usize) -> f32, scale: impl Fn(usize) ->
     ((a * u + b) * u + c) * u + p0
 }
 
+/// One element over segment `k` of the retail layout (82C89A50 / 82C89828): records `rec[k]`, `rec[k] + 1`; a
+/// neighbor segment shapes the tangent only across a soft key (shared record); the tangent scale is the key's at
+/// record `rec[k] + side`.
+fn segment_value(bounds: &[f32], rec: &[usize], value: impl Fn(usize) -> f32, scale: impl Fn(usize) -> f32, k: usize,
+    u: f32, cubic: bool) -> f32 {
+    let (p0, p1) = (value(rec[k]), value(rec[k] + 1));
+    let d = p1 - p0;
+    if !cubic {
+        return p0 + d * u;
+    }
+    let dc = bounds[k + 1] - bounds[k];
+    let tangent = |n: Option<usize>, soft: bool| -> f32 {
+        let Some(n) = n.filter(|&n| n < rec.len() && soft) else { return d };
+        let (dn, delta_n) = (bounds[n + 1] - bounds[n], value(rec[n] + 1) - value(rec[n]));
+        if dn + dc <= 1e-5 || dn <= 1e-5 {
+            return d;
+        }
+        d * dn / (dn + dc) + delta_n * (dc / dn) * dc / (dn + dc)
+    };
+    let soft_before = k > 0 && rec[k] == rec[k - 1] + 1;
+    let soft_after = k + 1 < rec.len() && rec[k] + 1 == rec[k + 1];
+    let m0 = tangent(k.checked_sub(1), soft_before) * scale(rec[k]);
+    let m1 = tangent(Some(k + 1), soft_after) * scale(rec[k] + 1);
+    let (a, b) = (m0 + m1 - 2.0 * d, 3.0 * d - 2.0 * m0 - m1);
+    ((a * u + b) * u + m0) * u + p0
+}
+
 impl CameraTrack {
     /// The camera at `time` seconds into the track (clamped to the keys).
     pub fn sample(&self, time: f32) -> Option<CameraSample> {
+        if self.records.len() + 1 == self.bounds.len() && !self.records.is_empty()
+            && self.records.iter().all(|&r| r + 1 < self.keys.len()) {
+            return Some(self.sample_segments(time));
+        }
         let keys = &self.keys;
         let first = keys.first()?;
         let segment = |s: usize| self.segments.get(s).copied().unwrap_or_default();
@@ -145,6 +169,28 @@ impl CameraTrack {
             look_space: g.look_space,
         })
     }
+
+    fn sample_segments(&self, time: f32) -> CameraSample {
+        let (bounds, rec, keys) = (&self.bounds, &self.records, &self.keys);
+        let last = rec.len() - 1;
+        let k = bounds[1..last + 1].iter().position(|&b| time < b).unwrap_or(last);
+        let span = bounds[k + 1] - bounds[k];
+        let u = if span > 0.0 { ((time - bounds[k]) / span).clamp(0.0, 1.0) } else { 1.0 };
+        let g = self.segments.get(k).copied().unwrap_or_default();
+        let value = |pick: fn(&CameraKey, usize) -> f32, i: usize, tangent: fn(&CameraKey) -> f32, cubic: bool| {
+            segment_value(bounds, rec, |r| pick(&keys[r], i), |r| tangent(&keys[r]), k, u, cubic)
+        };
+        let eye = [0, 1, 2].map(|i| value(|k, i| k.eye[i], i, |k| k.tangent_eye, g.cubic_eye));
+        let look = [0, 1, 2].map(|i| value(|k, i| k.look[i], i, |k| k.tangent_look, g.cubic_look));
+        CameraSample {
+            eye,
+            look,
+            dutch: value(|k, _| k.dutch, 0, |k| k.tangent_eye, g.cubic_eye),
+            lens_mm: value(|k, _| k.lens_mm, 0, |k| k.tangent_eye, g.cubic_eye),
+            eye_space: g.eye_space,
+            look_space: g.look_space,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -161,7 +207,7 @@ mod tests {
         let track = CameraTrack { length: 2.0, keys: vec![key(0.0, 0.0, 1.0), key(2.0, 4.0, 1.0)], ..Default::default() };
         assert_eq!(track.sample(0.0).unwrap().eye[0], 0.0);
         assert!((track.sample(2.0).unwrap().eye[0] - 4.0).abs() < 1e-5);
-        // Both tangents are D with no neighbours: the Hermite is the straight line.
+        // Both tangents are D with no neighbors: the Hermite is the straight line.
         assert!((track.sample(0.5).unwrap().eye[0] - 1.0).abs() < 1e-5);
     }
 
@@ -193,6 +239,28 @@ mod tests {
         // Evenly spaced collinear keys: the spline stays on the line.
         let track = CameraTrack { length: 2.0, keys: vec![key(0.0, 0.0, 1.0), key(1.0, 1.0, 1.0), key(2.0, 2.0, 1.0)],
             ..Default::default() };
+        for t in [0.25, 0.5, 1.3, 1.9] {
+            assert!((track.sample(t).unwrap().eye[0] - t).abs() < 1e-5, "{t}");
+        }
+    }
+
+    #[test]
+    fn segments_use_their_bounds_and_a_hard_key_cuts() {
+        // Two segments over 0..1..3 s; records 0,1 then 2,3: the key at 1 s is hard (a cut), so the second
+        // segment starts from its own record and no tangent crosses the cut.
+        let keys = vec![key(0.0, 0.0, 1.0), key(0.0, 2.0, 1.0), key(0.0, 10.0, 1.0), key(0.0, 14.0, 1.0)];
+        let track = CameraTrack { length: 3.0, keys, segments: Vec::new(), bounds: vec![0.0, 1.0, 3.0], records: vec![0, 2] };
+        assert!((track.sample(0.5).unwrap().eye[0] - 1.0).abs() < 1e-5);
+        assert!((track.sample(1.0).unwrap().eye[0] - 10.0).abs() < 1e-5, "the cut jumps to the second record");
+        assert!((track.sample(2.0).unwrap().eye[0] - 12.0).abs() < 1e-5);
+        assert!((track.sample(9.0).unwrap().eye[0] - 14.0).abs() < 1e-5, "past the end holds the last record");
+    }
+
+    #[test]
+    fn a_soft_key_shares_its_record_and_smooths_across() {
+        // Records 0,1,2 over bounds 0,1,2 (soft key at 1 s): evenly spaced collinear values stay on the line.
+        let keys = vec![key(0.0, 0.0, 1.0), key(0.0, 1.0, 1.0), key(0.0, 2.0, 1.0)];
+        let track = CameraTrack { length: 2.0, keys, segments: Vec::new(), bounds: vec![0.0, 1.0, 2.0], records: vec![0, 1] };
         for t in [0.25, 0.5, 1.3, 1.9] {
             assert!((track.sample(t).unwrap().eye[0] - t).abs() < 1e-5, "{t}");
         }

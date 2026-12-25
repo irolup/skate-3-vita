@@ -54,8 +54,16 @@ pub(crate) struct CareerStatsTracker {
     pushes: PushLatch,
     /// The bail running now (Hall of Meat record), added to the rows when it ends.
     bail: Option<BailRecord>,
+    /// The running bail for the Hall of Meat popup, taken ten times a second.
+    pub popup: Option<skate_core::career_stats::HomPopup>,
+    popup_ticks: u32,
     /// Totals changed since the game last took them.
     pub dirty: bool,
+    /// The last closed bail (Phase 5 CH; upstream `Challenges::last_bail*`): how many closed, its score, pose and summary.
+    pub bails_closed: u32,
+    pub last_score: Option<skate_core::hall_of_meat::BailScore>,
+    pub last_pose: Option<usize>,
+    pub last_summary: skate_core::hall_of_meat::BailSummary,
 }
 
 impl CareerStatsTracker {
@@ -122,8 +130,11 @@ impl CareerStatsTracker {
         if wiping {
             let skeleton = &s.player_input.physical.skeleton;
             let (over, strength) = (skeleton.over_599 != 0, skeleton.response_strength_580);
-            let peds = s.ped_hits.iter().map(|h| h.0);
-            let vehicles = s.vehicle_hits.iter().map(|h| h.0);
+            // Points by the hit entity's scoring type (0x82DAF948): ours take the default entry for every ped and car
+            // (NOT RETAIL YET: the entity rows are not looked up, and hit props score nothing).
+            let points = physics.settings.hall_of_meat_scoring.as_ref().map_or(0, |sc| sc.entity_points(None));
+            let peds: Vec<(u64, u32)> = s.ped_hits.iter().map(|h| (h.0, points)).collect();
+            let vehicles: Vec<(u64, u32)> = s.vehicle_hits.iter().map(|h| (h.0, points)).collect();
             let contacts = &s.collision_feedback.bones;
             let airborne = skate_core::hall_of_meat::airborne(&contacts.map(|b| b.groups[3]), &contacts.map(|b| b.normal[1]),
                 &contacts.map(|b| b.specific_normal[1]));
@@ -148,7 +159,16 @@ impl CareerStatsTracker {
                 let impacts = skate_core::hall_of_meat::part_impacts(&bones.map(|b| b.force), &bones.map(|b| b.specific_force));
                 bail.injuries.tick(tuning, &impacts, dt * BailRecord::TICK_RATE);
             }
+            if self.popup.is_none() || self.popup_ticks == 0 {
+                self.popup = physics.settings.hall_of_meat_scoring.as_ref().map(|g| bail.popup(physics.settings.hall_of_meat.as_ref(), g));
+            }
+            self.popup_ticks = (self.popup_ticks + 1) % 6;
         } else if let Some(bail) = self.bail.take() {
+            (self.popup, self.popup_ticks) = (None, 0);
+            self.last_pose = bail.poses.pose_at_close();
+            self.bails_closed += 1;
+            self.last_summary = bail.summary();
+            self.last_score = physics.settings.hall_of_meat_scoring.as_ref().map(|g| bail.score(physics.settings.hall_of_meat.as_ref(), g));
             for (i, v) in bail.rows() {
                 self.record(i, v);
             }

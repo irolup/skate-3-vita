@@ -150,6 +150,18 @@ pub(crate) fn decode_block_bytes(block: &[u8], out: &mut [f32; BLOCK_FRAMES]) {
     }
 }
 
+/// Decodes one `BLOCK_BYTES` block as PCM16 (the movie player's output; the same steps as [`decode_block_bytes`]).
+pub fn decode_block_pcm16(block: &[u8], out: &mut [i16; BLOCK_FRAMES]) {
+    let mut predictor = i32::from(i16::from_le_bytes([block[0], block[1]]));
+    let mut index = i32::from(block[2]).min(88);
+    for (k, o) in out.iter_mut().enumerate() {
+        let byte = block[4 + k / 2];
+        let nibble = if k % 2 == 0 { byte & 15 } else { byte >> 4 };
+        (predictor, index) = step(predictor, index, nibble);
+        *o = predictor as i16;
+    }
+}
+
 /// One channel's samples: the reference's `f32`, IMA ADPCM in memory, or IMA ADPCM read ahead from
 /// a file on the card (the Vita's ambience beds).
 #[derive(Clone, Debug)]

@@ -26,6 +26,15 @@ pub const PARKS: [&str; 7] = [
     "MaloofMoneyCup",
     "SkateSchool",
 ];
+/// The DLC packages' park-sized maps, baked with the parks when the player's setup converted them.
+pub const DLC_PARKS: [&str; 4] = ["Zen", "BackLotParkDLC", "DownTownSkateParkNightDLC", "MaloofMoneyCupDLC"];
+
+/// `disc`, then the maps of `dlc` the install holds.
+pub fn with_dlc(install: &Path, disc: &[&str], dlc: &[&str]) -> Vec<String> {
+    let held = |name: &&&str| install.join("maps").join(format!("{name}.skate")).is_file();
+    disc.iter().chain(dlc.iter().filter(held)).map(|s| s.to_string()).collect()
+}
+
 /// Fixed exposure for the retail tone curve (the reference adapts between 0.75 and 2.5
 /// towards a 0.25 target luminance).
 const EXPOSURE: f32 = 1.4;
@@ -41,7 +50,7 @@ pub fn bake(install: &Path, out: &Path, names: &[String]) -> Result<(), String> 
         let started = std::time::Instant::now();
         let source = SkateMap::load(&install.join("maps").join(format!("{name}.skate")))?;
         let props_path = assets.join("private/native-props").join(format!("{name}.skate"));
-        let props = if props_path.is_file() && !movable_props() {
+        let props = if props_path.is_file() && keep_prop_copies() {
             Some(SkateMap::parse_render_only(&std::fs::read(&props_path).map_err(|e| e.to_string())?)?)
         } else {
             None
@@ -164,14 +173,17 @@ pub fn bake_trick_guide(install: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `VITA_BAKE_MOVABLE_PROPS=1`: the props are drawn from `props.pak` (`vita-bake props`) at
-/// their physics poses, so the park and district renders leave them out.
-pub fn movable_props() -> bool {
-    std::env::var("VITA_BAKE_MOVABLE_PROPS").is_ok_and(|v| v == "1")
+/// The game draws a map's movable objects from `props.pak` (`vita-bake props`) at their physics poses, so the map's own
+/// render leaves them out (else a copy of each stays where it stood). `VITA_BAKE_MOVABLE_PROPS=0` keeps the copies, for
+/// a card without `props.pak`.
+fn keep_prop_copies() -> bool {
+    std::env::var("VITA_BAKE_MOVABLE_PROPS").is_ok_and(|v| v == "0")
 }
 
 /// The districts.
 pub const DISTRICTS: [&str; 3] = ["Industrial", "University", "DownTown"];
+/// The DLC packages' maps too heavy for a park pack (294k to 500k collision triangles), streamed like the districts.
+pub const DLC_DISTRICTS: [&str; 3] = ["DLC_DW_MegaCompund", "AGPark", "SanitariumDLC"];
 
 /// `map_<District>.pak` with the simulation part only (streamed collision on the
 /// device without the district render): collision, rails, materials, a validated spawn and
@@ -234,7 +246,7 @@ pub fn bake_district(install: &Path, out: &Path, names: &[String]) -> Result<(),
         let started = std::time::Instant::now();
         let source = SkateMap::load(&install.join("maps").join(format!("{name}.skate")))?;
         let props_path = assets.join("private/native-props").join(format!("{name}.skate"));
-        let props = if props_path.is_file() && !movable_props() {
+        let props = if props_path.is_file() && keep_prop_copies() {
             Some(SkateMap::parse_render_only(&std::fs::read(&props_path).map_err(|e| e.to_string())?)?)
         } else {
             None

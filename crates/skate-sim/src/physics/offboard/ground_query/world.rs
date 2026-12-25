@@ -121,6 +121,7 @@ pub fn with_world_scene<'w, T>(
         island_flags: metadata.island_flags,
         static_edges: &[],
         static_metadata: &metadata.static_edges,
+        rails: world.rails,
         primary_edges,
         indexed_edges,
     };

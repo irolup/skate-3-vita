@@ -119,10 +119,12 @@ pub fn decode_lod(bytes: &[u8]) -> Result<Vec<TileMesh>, String> {
                 bounds_max: [f[7], f[8], f[9]],
             });
         }
-        let vertex_data = r.block()?.to_vec();
+        let vertex_data = crate::try_to_vec(r.block()?)?;
         let count = r.u32()? as usize;
         let raw = r.take(count * 2)?;
-        let indices: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let mut indices: Vec<u16> = Vec::new();
+        indices.try_reserve_exact(count).map_err(|_| format!("out of memory copying {} indices", count))?;
+        indices.extend(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
         let vertices = (vertex_data.len() / STRIDE) as u32;
         if vertex_data.len() % STRIDE != 0 || indices.iter().any(|&i| u32::from(i) >= vertices) || draws.iter().any(|d| (d.first_index + d.index_count) as usize > indices.len()) {
             return Err("a tile mesh refers outside itself".into());
@@ -337,9 +339,17 @@ impl DistrictFile {
 
     /// [`Self::read_range`] counted for `source` (`skate_data::io_gate::account`).
     pub fn read_range_for(&self, source: &str, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+        // Everything but the collision window's own reads waits while a window is being built (the sim waits for it).
+        if source != "district collision" {
+            skate_data::io_gate::defer_to_urgent(std::time::Duration::from_millis(1500));
+        }
         let _foreground = skate_data::io_gate::foreground();
         let started = std::time::Instant::now();
-        let mut out = vec![0u8; len as usize];
+        // A failed allocation is an error, not an abort: the heap is nearly all in use and a tile or a window may ask
+        // when no block of its size is free (device 3 Dec: "ALLOC FAILED 471596 bytes" on a tile load ended the game).
+        let mut out = Vec::new();
+        out.try_reserve_exact(len as usize).map_err(|_| format!("out of memory reading {len} bytes for {source}"))?;
+        out.resize(len as usize, 0u8);
         let mut file = self.file.lock().map_err(|_| "district file lock poisoned".to_string())?;
         file.seek(SeekFrom::Start(self.data_start + offset)).map_err(|e| e.to_string())?;
         file.read_exact(&mut out).map_err(|e| e.to_string())?;

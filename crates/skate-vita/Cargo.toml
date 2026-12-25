@@ -13,6 +13,8 @@ skate-core = { path = "../skate-core" }
 vita-platform = { path = "../vita-platform" }
 vita-render = { path = "../vita-render" }
 vita-pack = { path = "../vita-pack" }
+# The player's own songs.
+vita-music = { path = "../vita-music" }
 # The loaders' virtual file system (the packs are mounted into it).
 skate-data = { path = "../skate-data" }
 # The retail board audio with the Vita arithmetic.
@@ -40,6 +42,8 @@ soak = ["skate-sim/oracle"]
 audio-profile = ["game-audio/profile"]
 # The real heap use (mallinfo, a hitch every 10 s) and vitaGL's free pools in a MEM log line.
 mem-log = []
+# Phase 5 C4: unattended challenge runs from ux0:data/SKATEVITA/dev-start.txt (src/dev_start.rs).
+dev-start = []
 # Logs every physical state change of the skater (app side only).
 state-log = []
 # skate-core stage timers (the prop paths) and the sim's tracing spans: ms per tick in STAGES and
@@ -54,10 +58,17 @@ fe-profile = ["skate-ui/fe-profile"]
 [target.'cfg(target_os = "vita")'.dependencies]
 vitasdk-sys = { version = "0.3.3", features = ["SceCtrl_stub", "SceLibKernel_stub", "SceProcessmgr_stub"] }
 vita-newlib-shims = "0.3.1"
+vita-movie = { path = "../vita-movie" }
 
 [package.metadata.vita]
+# No `-s`: an unsafe self. cargo-vita's default is a safe one, and on some consoles a safe app cannot
+# read ur0:, where vitaGL looks for the shader compiler (libshacccg.suprx); the first draw then crashes
+# in SceGxm (public issue #3).
+vita_make_fself_flags = []
+# cargo-vita's default flags, plus the version the Vita shows (the workspace version, as the Vita writes it).
+vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00", "-s", "VERSION=01.00"]
 title_id = "SKTV00001"
-title_name = "Skate Vita"
+title_name = "Skate 3"
 assets = "../../static"
 # Both runtimes: the game uses panic_abort (release), the on-device test builds use
 # panic_unwind (profile vita-test). cargo-vita takes build_std from the alphabetically

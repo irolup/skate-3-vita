@@ -65,7 +65,7 @@ impl Texture {
         let height = r.u16()?;
         let format = Format::from_code(r.u8()?)?;
         let mips = (0..r.u8()?)
-            .map(|_| r.block().map(<[u8]>::to_vec))
+            .map(|_| r.block().and_then(crate::try_to_vec))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { width, height, format, mips })
     }

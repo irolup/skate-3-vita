@@ -50,7 +50,7 @@ pub struct WanderParams {
     /// NOT RETAIL (ours, a safety net): still pinned after this many seconds, the ped gives up its target and plans
     /// away from it (the pre-2026-10-19 stuck watch). 0 = off.
     pub give_up_seconds: f32,
-    /// Personal space for yielding, metres ahead (ours: the navigation record's 2.0,
+    /// Personal space for yielding, meters ahead (ours: the navigation record's 2.0,
     /// `Hash_7C8E344CDEC7510B`, meaning unverified).
     pub yield_distance: f32,
     /// NOT RETAIL: seconds a yielding ped waits before re-pathing to the same target: docs/hails-additions/26f-living-world-peds.md#ped-yield-patience
@@ -99,7 +99,7 @@ pub enum CrosswalkRule {
 /// Where a ped is about to step onto a road and what the walk light there shows (the game
 /// answers from the road network and the shared signal clock).
 pub trait WalkSignals {
-    /// The walk light for a crossing that starts at `at` (`None` = no signalled crossing).
+    /// The walk light for a crossing that starts at `at` (`None` = no signaled crossing).
     fn walk_light(&self, at: Vec3) -> Option<Light>;
 }
 
@@ -158,6 +158,9 @@ pub struct PedRoute {
     pub looped: bool,
 }
 
+/// Seconds a ped waits after a plan that found no reachable point (see [`PedNav::plan_wait`]).
+pub const PLAN_RETRY_SECONDS: f32 = 0.5;
+
 /// Per-ped navigation state.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PedNav {
@@ -191,6 +194,9 @@ pub struct PedNav {
     pub stuck_count: u32,
     /// The still timer fired in this still spell (it fires once until the ped moves out of `stuck_distance`).
     pub still_fired: bool,
+    /// Seconds before the next plan after one found no reachable point (NOT RETAIL, the Vita's cost: a ped standing where
+    /// nothing is reachable planned again every tick, 60 ms each: the 24 Nov 2026 follow the leader lag).
+    pub plan_wait: f32,
     /// Re-path to the same target on the next step (the still timer, a yield, the host's refused steps).
     pub repath_due: bool,
     /// How often the ped re-pathed to its target (logs, tests).
@@ -361,6 +367,7 @@ impl PedNav {
                 // No reachable point (retail: a NavPower failure event 1-3 sets `+32`, the bot is done): the ped stays
                 // put, arrives at once and picks a new target with the short fan next tick.
                 self.skip_long = true;
+                self.plan_wait = PLAN_RETRY_SECONDS;
                 vec![here.position]
             }
         };
@@ -481,7 +488,8 @@ impl PedNav {
             self.skip_long = true;
             self.stuck_count += 1;
         }
-        if arrived || give_up {
+        self.plan_wait = (self.plan_wait - dt).max(0.0);
+        if (arrived && self.plan_wait <= 0.0) || give_up {
             self.plan(mesh, params, here, heading, obstacles);
         } else if let Some(o) = obstacles.filter(|o| o.version != self.obstacle_version) {
             let rest = self.corners.split_off(self.next.min(self.corners.len()));
@@ -678,7 +686,7 @@ pub fn separation_ok(from: Vec3, to: Vec3, me: u64, others: &[Neighbour], radius
     separation_blocker(from, to, me, others, radius).is_none()
 }
 
-/// The first neighbour (index into `others`) that refuses the step: the two bodies touch there.
+/// The first neighbor (index into `others`) that refuses the step: the two bodies touch there.
 pub fn separation_blocker(from: Vec3, to: Vec3, me: u64, others: &[Neighbour], radius: f32) -> Option<usize> {
     others.iter().position(|o| {
         if o.order == me || (o.position[1] - to[1]).abs() > 2.0 {
@@ -691,7 +699,7 @@ pub fn separation_blocker(from: Vec3, to: Vec3, me: u64, others: &[Neighbour], r
 
 /// The mod crosswalk rule as a step check: under [`CrosswalkRule::WalkSignal`] a step from off
 /// the road onto a road polygon is only taken while the walk light there is green (or there is
-/// no signalled crossing). Always true under the retail default (`Off`).
+/// no signaled crossing). Always true under the retail default (`Off`).
 pub fn crosswalk_ok(mesh: &NavMesh, rule: CrosswalkRule, signals: &dyn WalkSignals, from: Vec3, to: Vec3) -> bool {
     if rule == CrosswalkRule::Off {
         return true;

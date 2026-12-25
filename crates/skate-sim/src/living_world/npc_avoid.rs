@@ -24,7 +24,7 @@ use skate_core::living_world::avoid::{self, AvoidMode, AvoidOutput, AvoidSelf, A
 use skate_core::living_world::replay::{node_flags, project_on_line};
 use std::collections::BTreeMap;
 
-/// Board position step of the AI board path, metres per 60 Hz tick (`82C05EC0`, 2 cm).
+/// Board position step of the AI board path, meters per 60 Hz tick (`82C05EC0`, 2 cm).
 pub(crate) const LATERAL_STEP: f32 = 0.02;
 
 /// Retail's skater obstacle size is not decoded per gatherer; the skater gatherer
@@ -41,7 +41,7 @@ pub(crate) struct NpcAvoid {
     pub last: AvoidOutput,
     /// Recorded 60 Hz frames the cursor is held back (fractional; the cursor uses the whole part).
     pub lag: f32,
-    /// Lateral offset of the drawn skater, metres right of the line, now and one tick back.
+    /// Lateral offset of the drawn skater, meters right of the line, now and one tick back.
     pub offset: f32,
     pub previous_offset: f32,
     /// The controller sub-mode state (`ctrl+568` ..., `skate_core::living_world::ai_controller`) and the line it
@@ -201,6 +201,7 @@ pub(crate) fn avoid(
         };
         let riding = !replay.cursor.finished && node.flags & (node_flags::AIRBORNE | node_flags::OFF_BOARD) == 0 && replay.cursor.current_trick() < 0;
         let me_id = npc.id.to_u64();
+        // The autopilot's NPC does not avoid the local player (observer 0): that is its own body.
         let near: Vec<Obstacle> = obstacles.iter().filter(|o| o.id != me_id).copied().collect();
         let speed = length(sample.velocity);
         let forward = if speed > 1e-3 { sample.velocity.map(|c| c / speed) } else { [0.0, 0.0, 1.0] };
@@ -245,14 +246,19 @@ pub(crate) fn avoid(
         if out.mode != a.last.mode {
             let target = out.steer_target.and_then(|id| out.entries.iter().find(|e| e.id == id));
             info!(
-                "NPC_AVOID #{} {} mode {} -> {} target {} cap {} floor {} lateral {:.2} lag {:.1} entries {} tick {tick}",
+                "NPC_AVOID #{} {} mode {} -> {} target {} cap {} floor {} own {:.2} sample {:.2} lateral {:.2} lag {:.1} entries {} tick {tick}",
                 npc.id.serial,
                 npc.character,
                 a.last.mode.name(),
                 out.mode.name(),
-                target.map_or("none".to_string(), |e| format!("{:?}#{} ttc {:.2}", e.kind, e.id, e.time_to_contact)),
+                target.map_or("none".to_string(), |e| {
+                    let v = near.iter().find(|o| o.id == e.id).map_or(0.0, |o| length(o.velocity));
+                    format!("{:?}#{} ttc {:.2} v {:.2}", e.kind, e.id, e.time_to_contact, v)
+                }),
                 if out.cap < f32::MAX { format!("{:.2}", out.cap) } else { "none".into() },
                 if out.floor_valid { format!("{:.2}", out.floor) } else { "none".into() },
+                out.own_speed,
+                speed,
                 out.lateral,
                 a.lag,
                 out.entries.len()

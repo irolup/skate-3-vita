@@ -1,0 +1,12 @@
+[package]
+name = "vita-music"
+description = "skate vita: the player's own MP3 songs (names, decoding, read-ahead)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# minimp3 (CC0), built by its crate (MIT) with the target's C compiler: NEON on the Vita, no heap.
+minimp3-sys = "0.6.0"

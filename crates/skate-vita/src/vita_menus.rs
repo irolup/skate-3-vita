@@ -8,7 +8,7 @@
 //! the living world and the system.
 use skate_core::menu_values::{number, ValueRule};
 use skate_core::menus::SettingValue;
-use skate_core::menus::{
+use skate_core::menus::{Rule, Condition, Cmp, 
     EntryRef, Handler, Icon, Item, Link, MenuContext, MenuRegistry, Owner, Setting, Tab, ValueHook, Widget,
 };
 use skate_ui::fe::crossbar_host::{sub_option_facts, SubOptionRow};
@@ -18,9 +18,11 @@ use crate::settings::{Difficulty, Settings, PEDESTRIANS, TRAFFIC};
 
 /// The registry owner of everything this module adds.
 const OWNER: &str = "vita";
-/// The free skate mode (`RetailMenus` context): the pause menu.
+/// Retail's career pause menu (mode word `0x830B7AE8` 1) and its free skate one (3), picked by 8261B1F0; each has a
+/// variant for a skate.park (its Create tab has Save Park).
+const CAREER_MODE: &str = "Career";
+const CAREER_PARK_MODE: &str = "CareerPark";
 const MODE: &str = "FreePlay";
-/// Retail's free skate in a skate.park: the pause menu there (its Create tab has Save Park).
 const PARK_MODE: &str = "FreePlayPark";
 /// The Vita's main menu: a mode of the same crossbar.
 const MAIN_MODE: &str = "VitaMain";
@@ -40,6 +42,9 @@ const DISTRICTS: &str = "VitaDistricts";
 const TRAINING: &str = "VitaTraining";
 const MAIN_MENU: &str = "VitaMainMenu";
 const QUIT: &str = "VitaQuit";
+/// Phase 5 C11f F4 (owner's ask, not retail: retail starts a career over with a new profile): clears the career and runs
+/// the boot flow again, after a warning.
+const NEW_CAREER: &str = "VitaNewCareer";
 const CONTROLS: &str = "VitaControls";
 const CALIBRATION: &str = "VitaCalibration";
 const REPLAY: &str = "ReplayEditor";
@@ -55,9 +60,18 @@ const TRICK_GUIDE: &str = "TrickGuide";
 const CHALLENGE_MAP: &str = "ChallengeMap";
 const GAME_SETTINGS: &str = "GameSettings";
 const EXTRAS: &str = "Extras";
+/// Retail's Music Player (FE 26), after Game Settings as retail has it; greyed without the movie or the song names.
+const MUSIC_PLAYER: &str = "MusicPlayer";
 const SKATE_PROFILE: &str = "SkateProfileOffline";
-/// Retail's SinglePlayer rows the Vita cannot run yet: listed as retail has them, greyed (no handler).
+/// Free Play's way back to the career (82708308).
 const RESUME_CAREER: &str = "ResumeCareer";
+/// Retail's pause items of a running challenge (its tables name them; the game places them at run time).
+const RESTART_CHALLENGE: &str = "RestartChallenge";
+const QUIT_CHALLENGE: &str = "QuitChallenge";
+/// 1 while a challenge runs.
+pub const CHALLENGE_RUNNING: &str = "challenge_running";
+/// The career menu's Free Play row, and the Free Play menu's (both open the skater list, FE 62).
+const FREE_PLAY: &str = "SoloFreeskate";
 const FREE_PLAY_OPTIONS: &str = "SoloFreeskateOptions";
 const SKATE_WITH: &str = "SkateWith";
 /// Retail's row of the career's team screens (the only way to the customisation): here it opens FE 15 directly.
@@ -65,10 +79,15 @@ const MY_CAREER_TEAM: &str = "MyCareerTeam";
 
 const DIFFICULTY: &str = "ID_GAMESETTINGS_DIFFICULTY_OPTIONS";
 const SFX_VOLUME: &str = "ID_GAMESETTINGS_SFXVOLUME";
+const MUSIC_VOLUME: &str = "ID_GAMESETTINGS_MUSICVOLUME";
 /// Retail's Minimap row (settings +158, default on): the HUD minimap (retail_hud.rs).
 const MINIMAP: &str = "ID_GAMESETTINGS_MINIMAP_TOGGLE";
 /// Retail's Units row (default metric): the loading screen's Stats panel distances.
 const UNITS: &str = "ID_GAMESETTINGS_UNITS_TOGGLE";
+/// Retail's Camera Angle row (settings +0xBC: 0 Low, 1 High; new profile Low, `824FFAB0`).
+const CAMERA: &str = "ID_GAMESETTINGS_CAMERA_ANGLE_TOGGLE";
+/// The player's own songs, under the Music Volume (ours).
+const MY_MUSIC: &str = "VITA_MY_MUSIC";
 const REAR_TOUCH: &str = "VITA_REAR_TOUCH";
 const DPAD_BUMPERS: &str = "VITA_DPAD_BUMPERS";
 const FRONT_TOUCH: &str = "VITA_FRONT_TOUCH";
@@ -83,6 +102,7 @@ const DROPPER_FREE_CAMERA: &str = "VITA_DROPPER_FREE_CAMERA";
 const PHYSICS: &str = "VITA_PHYSICS";
 const AUDIO: &str = "VITA_AUDIO";
 const PROP_SOUNDS: &str = "VITA_PROP_SOUNDS";
+const SHADOW: &str = "VITA_SHADOW";
 const DEBUG_HUD: &str = "VITA_DEBUG_HUD";
 const MENU_STYLE: &str = "VITA_MENU_STYLE";
 
@@ -110,6 +130,9 @@ pub enum Choice {
     Replay(usize),
     TrickAnalyzer,
     ManualMeter,
+    /// The running challenge: start it over, or leave it.
+    RestartChallenge,
+    QuitChallenge,
     /// Save the skate.park (Save Park).
     SavePark,
     /// skate.Park's rows: Park Setup, the saved parks.
@@ -118,6 +141,10 @@ pub enum Choice {
     /// My Career Team: the team screen (FE 67), whose Edit Skater opens the customisation.
     Team,
     MyParks,
+    /// Resume Career: out of Free Play, as You.
+    ResumeCareer,
+    /// New Career (F4): the warning first, then the career cleared and the boot flow again.
+    NewCareer,
 }
 
 fn row(labels: &[&str], helpers: &[&str]) -> SubOptionRow {
@@ -146,6 +173,7 @@ pub fn customize(c: Customize, worlds: &Worlds) {
         item(TRAINING, "Training", "skatepark", "Skate School, or the test course.", TRAINING_KIND as i32),
         item(MAIN_MENU, "Main menu", "quitsession", "Back to the main menu.", -1),
         item(QUIT, "Quit", "quit", "Leave the game.", -1),
+        item(NEW_CAREER, "New Career", "restart", "Start over from the beginning. Your progress and unlocked items are lost.", -1),
         item(CONTROLS, "Controls", "trickguide", "Which button does what on the Vita.", -1),
         item(CALIBRATION, "Stick calibration", "onscreenhelp", "Check that both sticks reach every direction.", -1),
     ]);
@@ -154,25 +182,30 @@ pub fn customize(c: Customize, worlds: &Worlds) {
     }
     // Retail's tabs, with the Vita's rows (the others leave this mode).
     if let Some(mode) = c.data.modes.iter_mut().find(|m| m.key == MODE) {
-        let rows = |category: &str| -> Vec<String> {
+        let rows = |category: &str, career: bool| -> Vec<String> {
             match category {
                 // Retail's rows (the parks, districts and Skate School are Challenge Map locations; the session marker
                 // stands in for Respawn), quit at the end of Options (user 2026-10-23; the start-up menu is not reached
                 // from here: the Challenge Map has every world).
-                "SinglePlayer" => vec![CHALLENGE_MAP, MY_CAREER_TEAM, RESUME_CAREER, FREE_PLAY_OPTIONS, SKATE_WITH, SKATE_PROFILE],
+                "SinglePlayer" if career => vec![RESTART_CHALLENGE, QUIT_CHALLENGE, CHALLENGE_MAP, MY_CAREER_TEAM, SKATE_PROFILE, SKATE_WITH, FREE_PLAY],
+                "SinglePlayer" => vec![CHALLENGE_MAP, RESUME_CAREER, FREE_PLAY_OPTIONS, SKATE_WITH, SKATE_PROFILE],
                 "Create" => vec![REPLAY, ENTER_SKATE_PARK],
                 "Learn" => vec![TRICK_GUIDE, ON_SCREEN_HELP, CONTROLS, CALIBRATION],
-                "Options" => vec![GAME_SETTINGS, EXTRAS, QUIT],
+                "Options" if career => vec![GAME_SETTINGS, MUSIC_PLAYER, EXTRAS, NEW_CAREER, QUIT],
+                "Options" => vec![GAME_SETTINGS, MUSIC_PLAYER, EXTRAS, QUIT],
                 _ => vec![],
             }
             .into_iter()
             .map(String::from)
             .collect()
         };
-        mode.tabs = mode.tabs.iter().map(|t| Tab { category: t.category.clone(), items: rows(&t.category) }).filter(|t| !t.items.is_empty()).collect();
+        let tabs = |career: bool| -> Vec<Tab> {
+            mode.tabs.iter().map(|t| Tab { category: t.category.clone(), items: rows(&t.category, career) }).filter(|t| !t.items.is_empty()).collect()
+        };
+        let (career_tabs, free_tabs) = (tabs(true), tabs(false));
+        mode.tabs = free_tabs;
         // In a skate.park (retail FreePlayPark): the same tabs, Save Park first in Create.
-        let park_tabs: Vec<Tab> = mode
-            .tabs
+        let park_tabs = |tabs: &[Tab]| -> Vec<Tab> { tabs
             .iter()
             .map(|t| {
                 let mut items = t.items.clone();
@@ -182,8 +215,14 @@ pub fn customize(c: Customize, worlds: &Worlds) {
                 }
                 Tab { category: t.category.clone(), items }
             })
-            .collect();
-        let park = skate_core::menus::Mode { key: PARK_MODE.into(), title: mode.title.clone(), slots: mode.slots, tabs: park_tabs };
+            .collect() };
+        let new_mode = |key: &str, title: &str, tabs: Vec<Tab>| skate_core::menus::Mode { key: key.into(), title: title.into(), slots: mode.slots, tabs };
+        const CAREER_TITLE: &str = "ID_CROSSBAR_SINGLE_PLAYER_MODE_TITLE";
+        let others = [
+            new_mode(PARK_MODE, &mode.title, park_tabs(&mode.tabs)),
+            new_mode(CAREER_PARK_MODE, CAREER_TITLE, park_tabs(&career_tabs)),
+            new_mode(CAREER_MODE, CAREER_TITLE, career_tabs.clone()),
+        ];
         // The main menu: the same tabs without what needs a session (respawn, the replay, the main menu itself).
         let main_rows = |category: &str| -> Vec<String> {
             match category {
@@ -203,8 +242,8 @@ pub fn customize(c: Customize, worlds: &Worlds) {
             tabs: mode.tabs.iter().map(|t| Tab { category: t.category.clone(), items: main_rows(&t.category) }).filter(|t| !t.items.is_empty()).collect(),
         };
         c.data.modes.push(main);
-        c.data.modes.retain(|m| m.key != PARK_MODE);
-        c.data.modes.push(park);
+        c.data.modes.retain(|m| others.iter().all(|o| o.key != m.key));
+        c.data.modes.extend(others);
     }
     let sub = &mut *c.sub_options;
     if sub.len() <= REPLAY_KIND {
@@ -245,11 +284,21 @@ pub fn customize(c: Customize, worlds: &Worlds) {
             vec![
                 setting(AUDIO, "Board sounds", Widget::Selector),
                 setting(PROP_SOUNDS, "Prop sounds", Widget::Selector),
+                setting(SHADOW, "Skater shadow", Widget::Selector),
                 setting(DEBUG_HUD, "Debug overlay", Widget::Selector),
                 setting(MENU_STYLE, "Menu style", Widget::Selector),
             ],
         ),
     ];
+    // My music goes right under the Music Volume (retail's Audio screen).
+    if c.data.screens.iter().any(|s| s.iter().any(|r| r == MUSIC_VOLUME)) {
+        c.data.settings.push(setting(MY_MUSIC, "My music", Widget::Selector));
+        for screen in c.data.screens.iter_mut() {
+            if let Some(at) = screen.iter().position(|r| r == MUSIC_VOLUME) {
+                screen.insert(at + 1, MY_MUSIC.into());
+            }
+        }
+    }
     for (link, title, rows) in screens {
         let screen = c.data.screens.len();
         c.data.screens.push(rows.iter().map(|r| r.id.clone()).collect());
@@ -280,7 +329,15 @@ fn cycle(labels: &[&str]) -> ValueRule {
 
 /// The registry side: handlers for the Vita's items, rules and values for its settings rows.
 pub fn register(registry: &mut MenuRegistry, settings: &Settings) {
-    for id in [MY_CAREER_TEAM, SKATE, RESPAWN, PARKS, DISTRICTS, TRAINING, MAIN_MENU, QUIT, CONTROLS, CALIBRATION, REPLAY, ON_SCREEN_HELP, SAVE_PARK, ENTER_SKATE_PARK] {
+    // Only while a challenge runs. NOT RETAIL YET: where retail's challenge pause menu puts them is not read.
+    for id in [RESTART_CHALLENGE, QUIT_CHALLENGE] {
+        registry.set_visible(EntryRef::item(id), owner(), Condition::Rule(Rule::fact(CHALLENGE_RUNNING, Cmp::Ne, 0.0)));
+    }
+    // A new career only in free play (a running challenge would be cut off).
+    registry.set_visible(EntryRef::item(NEW_CAREER), owner(), Condition::Rule(Rule::fact(CHALLENGE_RUNNING, Cmp::Eq, 0.0)));
+    // Nor Free Play: retail's menu of a running challenge has no such row.
+    registry.set_visible(EntryRef::item(FREE_PLAY), owner(), Condition::Rule(Rule::fact(CHALLENGE_RUNNING, Cmp::Eq, 0.0)));
+    for id in [RESUME_CAREER, RESTART_CHALLENGE, QUIT_CHALLENGE, MY_CAREER_TEAM, SKATE, RESPAWN, PARKS, DISTRICTS, TRAINING, MAIN_MENU, QUIT, NEW_CAREER, CONTROLS, CALIBRATION, REPLAY, ON_SCREEN_HELP, SAVE_PARK, ENTER_SKATE_PARK] {
         if registry.data().item(id).is_some() {
             registry.register_handler(EntryRef::item(id), Handler { owner: owner(), select: true, highlight: false, callback: None });
         }
@@ -289,7 +346,11 @@ pub fn register(registry: &mut MenuRegistry, settings: &Settings) {
     let pedestrians: Vec<&str> = PEDESTRIANS.iter().map(|t| t.0).collect();
     let difficulty: Vec<String> = ["EASY", "NORMAL", "HARDCORE"].iter().map(|l| format!("ID_GAMESETTINGS_DIFFICULTY_{l}")).collect();
     let units = skate_core::menu_values::retail_rule(UNITS).unwrap_or_else(toggle);
-    let rules: [(&str, ValueRule); 18] = [
+    let camera = skate_core::menu_values::retail_rule(CAMERA).unwrap_or_else(toggle);
+    let rules: [(&str, ValueRule); 22] = [
+        (MUSIC_VOLUME, ValueRule::retail_slider()),
+        (MY_MUSIC, cycle(&crate::settings::MyMusic::LABELS)),
+        (CAMERA, camera),
         (DIFFICULTY, cycle(&difficulty.iter().map(String::as_str).collect::<Vec<_>>())),
         (SFX_VOLUME, ValueRule::retail_slider()),
         (MINIMAP, toggle()),
@@ -306,6 +367,7 @@ pub fn register(registry: &mut MenuRegistry, settings: &Settings) {
         (PHYSICS, cycle(&["Fast", "Retail"])),
         (AUDIO, cycle(&["Retail", "Synth"])),
         (PROP_SOUNDS, toggle()),
+        (SHADOW, toggle()),
         (DEBUG_HUD, toggle()),
         (MENU_STYLE, cycle(&["Retail", "Plain"])),
     ];
@@ -331,8 +393,11 @@ pub fn write_settings(registry: &mut MenuRegistry, s: &Settings) {
     let values = [
         (DIFFICULTY, int(difficulty)),
         (SFX_VOLUME, SettingValue::Float(f64::from(s.volume.min(10)) / 10.0)),
+        (MUSIC_VOLUME, SettingValue::Float(f64::from(s.music_volume.min(10)) / 10.0)),
+        (MY_MUSIC, int(s.my_music)),
         (MINIMAP, flag(s.minimap)),
         (UNITS, flag(s.imperial)),
+        (CAMERA, flag(s.camera_high)),
         (REAR_TOUCH, flag(c.rear_touch_bumpers)),
         (DPAD_BUMPERS, flag(c.dpad_bumpers)),
         (FRONT_TOUCH, flag(c.front_touch_thumbs)),
@@ -345,6 +410,7 @@ pub fn write_settings(registry: &mut MenuRegistry, s: &Settings) {
         (PHYSICS, flag(!s.fast_physics)),
         (AUDIO, flag(!s.retail_audio)),
         (PROP_SOUNDS, flag(s.prop_sounds)),
+        (SHADOW, flag(s.shadow)),
         (DEBUG_HUD, flag(s.debug_hud)),
         (MENU_STYLE, flag(!s.retail_menus)),
     ];
@@ -365,8 +431,17 @@ pub fn read_setting(registry: &MenuRegistry, id: &str, s: &mut Settings) -> bool
     match id {
         DIFFICULTY => s.difficulty = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hardcore][index(3) as usize],
         SFX_VOLUME => s.volume = (v * 10.0).round().clamp(0.0, 10.0) as u8,
+        MUSIC_VOLUME => s.music_volume = (v * 10.0).round().clamp(0.0, 10.0) as u8,
+        MY_MUSIC => {
+            s.my_music = index(crate::settings::MyMusic::LABELS.len());
+            // They play in the Music Player's Playlist mode.
+            if s.my_music != 2 {
+                s.music_mode = 2;
+            }
+        }
         MINIMAP => s.minimap = on,
         UNITS => s.imperial = on,
+        CAMERA => s.camera_high = on,
         REAR_TOUCH => s.controls.rear_touch_bumpers = on,
         DPAD_BUMPERS => s.controls.dpad_bumpers = on,
         FRONT_TOUCH => s.controls.front_touch_thumbs = on,
@@ -379,6 +454,7 @@ pub fn read_setting(registry: &MenuRegistry, id: &str, s: &mut Settings) -> bool
         PHYSICS => s.fast_physics = !on,
         AUDIO => s.retail_audio = !on,
         PROP_SOUNDS => s.prop_sounds = on,
+        SHADOW => s.shadow = on,
         DEBUG_HUD => s.debug_hud = on,
         MENU_STYLE => s.retail_menus = !on,
         _ => return false,
@@ -388,7 +464,9 @@ pub fn read_setting(registry: &MenuRegistry, id: &str, s: &mut Settings) -> bool
 
 /// The crossbar's mode: the main menu (it stays: Back and Start do not close it) or the pause menu, in a skate.park
 /// (`park`) retail's park one.
-pub fn set_main_menu(context: &mut MenuContext, main: bool, park: bool) {
+pub fn set_main_menu(context: &mut MenuContext, main: bool, park: bool, free_play: bool) {
+    // Retail's mode word: 3 hides the Challenge Map's challenge tabs, only Locations is left.
+    context.facts.insert(skate_core::menus::facts::GAME_MODE.into(), if free_play && !main { 3.0 } else { 1.0 });
     // Save Park is selectable in a park (retail IsItemEnabled 8261FB18 reads the park's state; every park here).
     context.facts.insert(skate_core::menus::facts::PARK_SAVEABLE.into(), f64::from(u8::from(park && !main)));
     // Career / Free Play are off in a world flagged as a skate park (`82511168`, b673): the park worlds here. The San Van
@@ -399,10 +477,13 @@ pub fn set_main_menu(context: &mut MenuContext, main: bool, park: bool) {
     context.facts.insert(skate_core::menus::facts::SKATE_PARK_LOCKED.into(), 0.0);
     context.mode = if main {
         MAIN_MODE
-    } else if park {
-        PARK_MODE
     } else {
-        MODE
+        match (free_play, park) {
+            (true, false) => MODE,
+            (true, true) => PARK_MODE,
+            (false, false) => CAREER_MODE,
+            (false, true) => CAREER_PARK_MODE,
+        }
     }
     .into();
 }
@@ -424,6 +505,8 @@ pub fn choice(item: &str, sub: Option<usize>, worlds: &Worlds) -> Option<Choice>
     let world = |list: &[(usize, &str)]| sub.and_then(|k| list.get(k)).map(|(w, _)| Choice::World(*w));
     match (item, sub) {
         (SAVE_PARK, _) => Some(Choice::SavePark),
+        (RESTART_CHALLENGE, _) => Some(Choice::RestartChallenge),
+        (QUIT_CHALLENGE, _) => Some(Choice::QuitChallenge),
         (MY_CAREER_TEAM, _) => Some(Choice::Team),
         (ENTER_SKATE_PARK, Some(0)) => Some(Choice::NewPark),
         (ENTER_SKATE_PARK, Some(1)) => Some(Choice::MyParks),
@@ -434,6 +517,8 @@ pub fn choice(item: &str, sub: Option<usize>, worlds: &Worlds) -> Option<Choice>
         (TRAINING, _) => world(&worlds.training),
         (MAIN_MENU, _) => Some(Choice::MainMenu),
         (QUIT, _) => Some(Choice::Quit),
+        (NEW_CAREER, _) => Some(Choice::NewCareer),
+        (RESUME_CAREER, _) => Some(Choice::ResumeCareer),
         (CONTROLS, _) => Some(Choice::Controls),
         (CALIBRATION, _) => Some(Choice::Calibration),
         (REPLAY, Some(k)) => Some(Choice::Replay(k)),
@@ -467,9 +552,9 @@ mod tests {
         let tab = |c: &str, items: &[&str]| Tab { category: c.into(), items: items.iter().map(|i| (*i).to_owned()).collect() };
         let item = |id: &str| Item { id: id.into(), label: id.into(), icon: Icon::Retail("x".into()), help: String::new(), sub_option_kind: -1 };
         MenuData {
-            items: [REPLAY, ON_SCREEN_HELP, GAME_SETTINGS, "ChallengeMap", "TrickGuide", SAVE_PARK, ENTER_SKATE_PARK].map(item).to_vec(),
-            settings: vec![Setting { id: DIFFICULTY.into(), label: "d".into(), widget: Widget::Selector, link: None }],
-            screens: vec![vec![], vec![], vec![DIFFICULTY.into()]],
+            items: [REPLAY, ON_SCREEN_HELP, GAME_SETTINGS, "ChallengeMap", "TrickGuide", SAVE_PARK, ENTER_SKATE_PARK, RESTART_CHALLENGE, QUIT_CHALLENGE].map(item).to_vec(),
+            settings: [DIFFICULTY, MUSIC_VOLUME].map(|id| Setting { id: id.into(), label: "d".into(), widget: Widget::Selector, link: None }).to_vec(),
+            screens: vec![vec![], vec![], vec![DIFFICULTY.into(), MUSIC_VOLUME.into()]],
             modes: vec![Mode {
                 key: MODE.into(),
                 title: "t".into(),
@@ -491,8 +576,13 @@ mod tests {
         let (mut sub, mut titles) = (Vec::new(), vec!["T".to_owned(); 3]);
         customize(Customize { data: &mut data, sub_options: &mut sub, settings_titles: &mut titles }, &worlds());
         let mode = data.mode(MODE).unwrap();
-        assert_eq!(mode.tabs[0].items, [CHALLENGE_MAP, MY_CAREER_TEAM, RESUME_CAREER, FREE_PLAY_OPTIONS, SKATE_WITH, SKATE_PROFILE]);
-        assert_eq!(mode.tabs[3].items, [GAME_SETTINGS, EXTRAS, QUIT]);
+        assert_eq!(mode.tabs[0].items, [CHALLENGE_MAP, RESUME_CAREER, FREE_PLAY_OPTIONS, SKATE_WITH, SKATE_PROFILE], "retail's FreePlay");
+        assert_eq!(mode.tabs[3].items, [GAME_SETTINGS, MUSIC_PLAYER, EXTRAS, QUIT]);
+        let career = data.mode(CAREER_MODE).unwrap();
+        assert_eq!(career.tabs[0].items, [RESTART_CHALLENGE, QUIT_CHALLENGE, CHALLENGE_MAP, MY_CAREER_TEAM, SKATE_PROFILE, SKATE_WITH, FREE_PLAY]);
+        assert_eq!(career.tabs[3].items, [GAME_SETTINGS, MUSIC_PLAYER, EXTRAS, NEW_CAREER, QUIT]);
+        assert_eq!(data.mode(CAREER_PARK_MODE).unwrap().tabs[1].items[0], SAVE_PARK);
+        assert_eq!(choice(RESUME_CAREER, None, &worlds()), Some(Choice::ResumeCareer));
         assert_eq!(mode.tabs[2].items, [TRICK_GUIDE, ON_SCREEN_HELP, CONTROLS, CALIBRATION]);
         // In a skate.park: Save Park first in Create (retail FreePlayPark).
         let park = data.mode(PARK_MODE).unwrap();
@@ -502,6 +592,7 @@ mod tests {
         assert_eq!(choice(MY_CAREER_TEAM, None, &worlds()), Some(Choice::Team));
         assert_eq!(sub[TRAINING_KIND].labels, ["Skate School", "Course"]);
         assert_eq!(titles.len(), 6, "three Vita screens after retail's");
+        assert_eq!(rows_of(&data, 2), [DIFFICULTY, MUSIC_VOLUME, MY_MUSIC]);
         assert_eq!(rows_of(&data, 3), [REAR_TOUCH, DPAD_BUMPERS, FRONT_TOUCH]);
         assert!(rows_of(&data, 0).contains(&"VITA_WORLD_SETTINGS".to_owned()));
         let mut registry = MenuRegistry::new(data);
@@ -509,8 +600,17 @@ mod tests {
         register(&mut registry, &settings);
         let context = MenuContext::new(MODE);
         assert!(registry.enabled(&EntryRef::item(PARKS), &context));
+        // Restart and Quit show only while a challenge runs.
+        let quit = EntryRef::item(QUIT_CHALLENGE);
+        assert!(!registry.visible(&quit, &context));
+        assert!(registry.visible(&quit, &MenuContext::new(MODE).with(CHALLENGE_RUNNING, 1.0)));
+        assert!(registry.enabled(&quit, &MenuContext::new(MODE).with(CHALLENGE_RUNNING, 1.0)), "selectable");
+        assert_eq!(choice(QUIT_CHALLENGE, None, &worlds()), Some(Choice::QuitChallenge));
         let mut in_park = MenuContext::new(MODE);
-        set_main_menu(&mut in_park, false, true);
+        for (free, park, key, word) in [(false, false, CAREER_MODE, 1.0), (true, false, MODE, 3.0), (false, true, CAREER_PARK_MODE, 1.0), (true, true, PARK_MODE, 3.0)] {
+            set_main_menu(&mut in_park, false, park, free);
+            assert_eq!((in_park.mode.as_str(), in_park.facts[skate_core::menus::facts::GAME_MODE]), (key, word));
+        }
         assert!(registry.enabled(&EntryRef::item(SAVE_PARK), &in_park), "Save Park selectable in a park");
         assert!(registry.enabled(&EntryRef::item(ENTER_SKATE_PARK), &context));
         assert_eq!(choice(ENTER_SKATE_PARK, Some(1), &worlds()), Some(Choice::MyParks));
@@ -523,6 +623,13 @@ mod tests {
         registry.dispatch(MenuAction::Step { entry: EntryRef::setting(REAR_TOUCH), direction: Direction::Left }, &context);
         assert!(read_setting(&registry, REAR_TOUCH, &mut settings));
         assert_eq!(settings.controls.rear_touch_bumpers, !Settings::default().controls.rear_touch_bumpers);
+        // My music: only the player's songs, in the mode that plays them.
+        settings.my_music = 1;
+        settings.music_mode = 1;
+        write_settings(&mut registry, &settings);
+        registry.dispatch(MenuAction::Step { entry: EntryRef::setting(MY_MUSIC), direction: Direction::Left }, &context);
+        assert!(read_setting(&registry, MY_MUSIC, &mut settings));
+        assert_eq!((settings.my_music, settings.music_mode), (0, 2));
         assert_eq!(choice(TRAINING, Some(1), &worlds()), Some(Choice::World(0)));
         assert_eq!(choice(ON_SCREEN_HELP, Some(1), &worlds()), Some(Choice::ManualMeter));
     }
@@ -588,6 +695,16 @@ mod retail_tests {
         run(&mut ms, Some(APT_NEXT), 120);
         // Enabled rows: Difficulty, Audio, Video, then the Vita's (Controls, Online and Skatefeed are greyed: nothing
         // binds their rows); the movie skips greyed rows.
+        run(&mut ms, Some(13), 12);
+        // Audio: My music is under the Music Volume.
+        run(&mut ms, Some(APT_NEXT), 60);
+        run(&mut ms, Some(13), 12);
+        run(&mut ms, Some(13), 12);
+        let out = run(&mut ms, Some(APT_RIGHT), 30);
+        assert_eq!(out.settings.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), [MY_MUSIC], "{log:?}");
+        assert!(read_setting(&ms.menus.registry, MY_MUSIC, &mut settings));
+        assert_eq!(settings.my_music, 1);
+        run(&mut ms, Some(APT_PREVIOUS), 60);
         for _ in 0..3 {
             run(&mut ms, Some(13), 12);
         }
@@ -645,7 +762,7 @@ mod column_tests {
             register(&mut ms.menus.registry, &Settings::default());
             ms.set_sub_options(REPLAY_KIND, replay_row(&["Instant replay".to_owned(), "Saved one".to_owned()]));
             // The world lists are the main menu's (the pause menu reaches the worlds through the Challenge Map).
-            set_main_menu(&mut ms.menus.context, target == PARKS, false);
+            set_main_menu(&mut ms.menus.context, target == PARKS, false, false);
             let run = |ms: &mut MenuStage, keys: Vec<(u32, usize)>, frames: usize| {
                 ms.update_keys(keys, 1.0 / 60.0);
                 for _ in 1..frames {

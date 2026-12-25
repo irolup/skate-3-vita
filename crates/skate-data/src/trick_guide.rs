@@ -7,6 +7,8 @@ use skate_core::trick_guide::{Category, Entry, Key, Slot, Subcategory, Trick, Tr
 const CATEGORY: &str = "Hash_8BD17173D2F48577";
 const SUBCATEGORY: &str = "Hash_187447EFFFDF8563";
 const TRICK: &str = "Hash_6918469984A8C596";
+/// scoring_tutorial (b945 §1): the tutorial callout's records with no scoring_trick record.
+const TUTORIAL: &str = "Hash_C294E3D46E9A4CAC";
 const NAME: &str = "Hash_7296FFD6010D73EF";
 const DESCRIPTION: &str = "Hash_273DF7D4EE7A4C1C";
 const TRICK_LABEL: &str = "Hash_843613E915014627";
@@ -105,6 +107,9 @@ pub fn load(data: &Collections, tables: &TrickGuideTables) -> TrickGuide {
             let r = Reader { data, cameras: &cameras, class: SUBCATEGORY, key: &row.key };
             let has_tricks = data.boolean(SUBCATEGORY, &row.key, HAS_TRICKS).unwrap_or(false);
             guide.subcategory.insert(key, Subcategory { entry: r.entry(NAME, DESCRIPTION), has_tricks });
+        } else if class == TUTORIAL {
+            let r = Reader { data, cameras: &cameras, class: TUTORIAL, key: &row.key };
+            guide.tutorial.insert(key, r.slots());
         } else if class == TRICK {
             let r = Reader { data, cameras: &cameras, class: TRICK, key: &row.key };
             let subcategory = data.field(TRICK, &row.key, TRICK_SUBCATEGORY).ok().and_then(|f| ref_key(f.data.as_str()));
@@ -132,6 +137,7 @@ pub fn to_json(g: &TrickGuide) -> serde_json::Value {
         "tricks": g.tricks.iter().map(|(k, t)| json!({"key": k, "entry": entry(&t.entry), "subcategory": t.subcategory, "order": t.order})).collect::<Vec<_>>(),
         "gestures": g.gestures,
         "buttons": g.buttons,
+        "tutorial": g.tutorial.iter().map(|(k, slots)| json!({"key": k, "slots": slots.iter().map(|s| [s.gesture, s.button, s.connector]).collect::<Vec<_>>()})).collect::<Vec<_>>(),
     })
 }
 
@@ -141,17 +147,20 @@ pub fn from_json(v: &serde_json::Value) -> Result<TrickGuide, String> {
     let bad = |what: &str| format!("trick guide JSON: bad {what}");
     let key = |v: &Value| v.as_u64().ok_or_else(|| bad("key"));
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    let entry = |v: &Value| -> Result<Entry, String> {
-        let slots = v["slots"].as_array().ok_or_else(|| bad("slots"))?.iter().map(|s| {
+    let slots_of = |v: &Value| -> Result<Vec<Slot>, String> {
+        Ok(v["slots"].as_array().ok_or_else(|| bad("slots"))?.iter().map(|s| {
             let n = |i: usize| s[i].as_u64().unwrap_or(0) as u32;
             Slot { gesture: n(0), button: n(1), connector: n(2) }
-        });
+        }).collect())
+    };
+    let entry = |v: &Value| -> Result<Entry, String> {
+        let slots = slots_of(v)?;
         Ok(Entry {
             label: text(&v["label"]),
             description: text(&v["description"]),
             animation: text(&v["animation"]),
             camera_track: v["camera_track"].as_i64().unwrap_or(0) as i16,
-            slots: slots.collect(),
+            slots,
         })
     };
     let list = |name: &str| v[name].as_array().cloned().ok_or_else(|| bad(name));
@@ -169,6 +178,10 @@ pub fn from_json(v: &serde_json::Value) -> Result<TrickGuide, String> {
         let subcategory = t["subcategory"].as_u64();
         g.tricks.push((key(&t["key"])?, Trick { entry: entry(&t["entry"])?, subcategory, order: t["order"].as_i64().unwrap_or(0) as i32 }));
     }
+    // Packs baked before the tutorial records (06f27a5c) have none: the callout then has no fallback.
+    for t in v["tutorial"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        g.tutorial.insert(key(&t["key"])?, slots_of(t)?);
+    }
     Ok(g)
 }
 
@@ -184,6 +197,7 @@ mod json_tests {
         g.subcategory.insert(9, Subcategory { entry: entry("s"), has_tricks: false });
         g.tricks.push((11, Trick { entry: entry("t"), subcategory: Some(9), order: -3 }));
         g.tricks.push((12, Trick { entry: entry("u"), subcategory: None, order: 4 }));
+        g.tutorial.insert(13, vec![Slot { gesture: 1, button: 2, connector: 0 }]);
         assert_eq!(from_json(&to_json(&g)).unwrap(), g);
     }
 }
@@ -201,4 +215,19 @@ fn installed_guide_clip_names() {
         if dir.join(format!("{name}1.abin")).is_file() { found += 1 } else { missing.push(name.clone()) }
     }
     eprintln!("CLIPS found {found}, missing {}: {:?}", missing.len(), &missing[..missing.len().min(10)]);
+}
+
+/// A callout's arg1 (a scoring_trick / scoring_tutorial record name) as its record key.
+pub fn record_key(name: &str) -> Option<Key> {
+    key_of(name)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_class_constants_are_the_record_class_names() {
+        use crate::attrib_hash::numeric_name;
+        assert_eq!(numeric_name("scoring_trick"), super::TRICK);
+        assert_eq!(numeric_name("scoring_tutorial"), super::TUTORIAL);
+    }
 }

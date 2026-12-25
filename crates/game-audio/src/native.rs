@@ -74,6 +74,55 @@ impl HostClock {
     }
 }
 
+/// `SFXObj_Bloom`'s update (`824ED840`, every pass): level = the larger of the presentation's bloom and the screen
+/// fade transition (the reel's BloomToWhite, 82795A70). Input 0 = level x 32767; below 1 the `fade_to_white` class
+/// (Sk8_moments) is released, else held, posted once with level x 100 (`824AF280`'s record).
+/// skate_vita: the record is posted with volume 0; after the MixMap's step the object's other method (`824ED9E8`,
+/// missing upstream, where the whoosh is silent) writes its output 0 as the volume and sends the record again.
+#[derive(Default)]
+pub(crate) struct Bloom {
+    level: f32,
+    node: Option<NodeId>,
+    class: Option<Option<usize>>,
+}
+
+impl Bloom {
+    pub(crate) const CLASS: &str = "fade_to_white";
+    pub(crate) const BANK: &str = "fade_to_white";
+
+    pub(crate) fn words(volume: i32, level: f32) -> [i32; 8] {
+        [volume.clamp(0, 32767), 0, 4096, 25000, 0, 0, 32767, ((level * 100.0) as i32).clamp(0, 100)]
+    }
+
+    pub(crate) fn step(&mut self, m: &mut MixMap, shared: &Shared, level: f32) {
+        let input = ((level * 32767.0) as i32).clamp(0, 32767);
+        m.set_input(keys::BLOOM, 0, input);
+        self.level = level;
+        if input >= 1 && self.node.is_some() {
+            return;
+        }
+        if input < 1 && self.node.is_none() {
+            return;
+        }
+        let Ok(mut rt) = shared.lock() else { return };
+        if input < 1 {
+            if let Some(node) = self.node.take() {
+                rt.release(node);
+            }
+            return;
+        }
+        if let Some(id) = *self.class.get_or_insert_with(|| rt.eval.class_id(Self::CLASS)) {
+            self.node = Some(rt.post(id, &Self::words(0, level)));
+        }
+    }
+
+    /// `824ED9E8`, after the MixMap's step.
+    pub(crate) fn update(&self, m: &MixMap, shared: &Shared) {
+        let (Some(node), Ok(mut rt)) = (self.node, shared.lock()) else { return };
+        rt.eval.redeliver(node, &Self::words(m.level(keys::BLOOM, 0) as i32, self.level));
+    }
+}
+
 /// CSTATEMGR_Emitter's pool = the MixMap's Emitter instances.
 pub(crate) const EMITTER_STATES: usize = 5;
 
@@ -86,6 +135,8 @@ pub struct Native {
     /// Bank stem → runtime bank id.
     pub(crate) banks: HashMap<String, usize>,
     pub(crate) emitter_class: Option<usize>,
+    /// SFXObj_Bloom (`fade_to_white`).
+    bloom: Bloom,
     /// The MixMap, when the install has `MixMapSK8.mxb`.
     pub(crate) mixmap: Option<MixMap>,
     /// The front-end sounds (the session marker's cellphone), when the install has them.
@@ -232,6 +283,7 @@ impl Native {
             shared: Arc::new(Mutex::new(runtime)),
             banks: HashMap::new(),
             emitter_class: None,
+            bloom: Bloom::default(),
             mixmap,
             frontend: None,
             ambience: Default::default(),
@@ -318,6 +370,8 @@ impl Native {
             Some(data) => data,
             None => library.bank_source(stem)?.load()?,
         };
+        #[cfg(target_os = "vita")]
+        println!("AUDIO_BANK {stem}: {} KiB", pcm.iter().flatten().map(|p| p.channels.iter().map(|c| c.len() / 2).sum::<usize>()).sum::<usize>() >> 10);
         let mut runtime = self.shared.lock().map_err(|_| "audio lock poisoned")?;
         let id = runtime.load_bank(bank, pcm);
         // An overlay can put a bank in a volume group (none without overlays).
@@ -359,6 +413,8 @@ impl Native {
         for (i, stem) in super::player_audio::SPLICE_BANKS.iter().enumerate() {
             match library.splice_bank(stem) {
                 Some((bank, pcm)) => {
+                    #[cfg(target_os = "vita")]
+                    println!("AUDIO_BANK splice {stem}: {} KiB", pcm.iter().flatten().map(|p| p.channels.iter().map(|c| c.len() / 2).sum::<usize>()).sum::<usize>() >> 10);
                     if let Ok(mut runtime) = self.shared.lock() {
                         let rt = &mut *runtime;
                         rt.splice.load_bank(stem, bank, pcm, &mut rt.mixer);
@@ -414,6 +470,9 @@ impl Native {
         let slide = load(self, SLIDE_BANKS);
         let tricks = load(self, TRICKS_BANKS);
         let treatment = load(self, TREATMENT_BANKS);
+        if let Err(e) = self.ensure_bank(library, Bloom::BANK) {
+            warn!("Game audio: {e}; the bloom transition stays silent (run setup to refresh the audio)");
+        }
         // With the tricks the foley utility is posted at boot, after Start_up_Play_ctl (`start`).
         if let Some(p) = &mut self.player {
             (p.rolling_on, p.rattle_on, p.slide_on, p.tricks_on, p.treatment_on) = (rolling, rattle, slide, tricks, treatment);
@@ -524,6 +583,8 @@ pub struct FrameInput<'a> {
     /// The teleport effect amount (`ui_audio::TeleportEffect`): the session marker's Go To Marker
     /// hold, 0..=1; None when not sent.
     pub teleport: Option<f32>,
+    /// The highlight reel's white (or the challenge's screen fade), 0..=1.
+    pub bloom: f32,
     /// The map the skater is in: its name (the retail map stem, `DownTown`) and a number that
     /// changes with every load; None while there is no map (no beds).
     pub map: Option<(&'a str, u64)>,
@@ -625,6 +686,8 @@ impl Native {
                 }
             }
         }
+        // skate_vita: before the clock's early return, so a transition that began is let go although the game is held.
+        native.bloom.step(m, &native.shared, if silenced { 0.0 } else { f.bloom });
         let Some(pass) = native.clock.pass(f.steps, silenced) else { return };
         native.frame_ticks = pass.ticks;
         for id in 1..=4 {
@@ -696,6 +759,7 @@ impl Native {
         for _ in 0..calls {
             m.tick(skate_audio::mixmap::cadence::CONSOLE_DT);
         }
+        native.bloom.update(m, &native.shared);
         if let (Some(player), Ok(mut runtime)) = (&mut native.player, native.shared.lock()) {
             player.update(m, &s, &mut runtime, speed_scale, loose);
         }

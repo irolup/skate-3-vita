@@ -10,6 +10,7 @@ use vita_pack::texture::{Format, Texture};
 use crate::course::{WORLD_STRIDE, WorldVertex};
 use crate::gl::Program;
 use crate::math::{AMBIENT, DIFFUSE, SKY, light_direction};
+use crate::shadow::Receivers;
 use crate::vgl::*;
 
 /// The skin palette size compiled into skin.vert.cg.
@@ -17,7 +18,7 @@ pub const MAX_JOINTS: usize = 40;
 /// Linear fog range (m).
 const FOG: [f32; 2] = [60.0, 160.0];
 
-const fn cstr(s: &str) -> &CStr {
+pub(crate) const fn cstr(s: &str) -> &CStr {
     match CStr::from_bytes_with_nul(s.as_bytes()) {
         Ok(c) => c,
         Err(_) => panic!("shader source must not contain NUL"),
@@ -66,6 +67,8 @@ pub(crate) struct ParkProgram {
     pub(crate) cutoff: Option<GLint>,
     /// The props' model matrix; `None` for the world, whose vertices are in world space.
     pub(crate) model: Option<GLint>,
+    /// The skater's shadow: its matrix, in the programs that read it (`crate::shadow`).
+    pub(crate) cast: Option<GLint>,
 }
 
 impl ParkProgram {
@@ -73,10 +76,11 @@ impl ParkProgram {
         Self::with_vertex(name, PARK_VERT, fragment, masked, false)
     }
 
-    fn with_vertex(name: &str, vertex: &CStr, fragment: &CStr, masked: bool, placed: bool) -> Self {
+    pub(crate) fn with_vertex(name: &str, vertex: &CStr, fragment: &CStr, masked: bool, placed: bool) -> Self {
         let program = Program::new(name, vertex, fragment, &[c"aPosition", c"aUv", c"aLightmapUv"]);
         let p = Self {
             model: placed.then(|| program.uniform(c"model")),
+            cast: None,
             viewproj: program.uniform(c"viewproj"),
             eye: program.uniform(c"eye"),
             fog: program.uniform(c"fog"),
@@ -241,6 +245,8 @@ struct Draw {
 
 struct SkaterGpu {
     vbo: GLuint,
+    /// What its shadow is drawn from.
+    caster: crate::shadow::Caster,
     /// The second UV set, one pair per vertex, for hair's opacity map.
     uv1_vbo: Option<GLuint>,
     ibo: GLuint,
@@ -279,18 +285,28 @@ pub struct Scene {
     skater: Option<SkaterGpu>,
     /// The NPC skaters' looks (`load_npc_looks`), each a mesh of its own on the same rig.
     npc_skaters: Vec<SkaterGpu>,
+    actor: Option<SkaterGpu>,
     /// The loaded retail park; the Course is drawn when there is none.
     park_gpu: Option<ParkGpu>,
     /// R2: the Trick Guide's demo set (drawn instead of the world by `draw_demo` while the guide is open).
     demo_gpu: Option<ParkGpu>,
     /// A campaign district: tiles streamed in while skating; drawn instead of a park.
     district: Option<crate::district::DistrictGpu>,
+    /// The world's water surfaces (`load_water`), and the photo picker's blur while it is on.
+    water: Option<crate::water::WaterGpu>,
+    focus: Option<crate::focus::Focus>,
+    /// The skater's shadow: made when first on; the sun it falls from (None: off), and this frame's.
+    shadow: Option<crate::shadow::Shadow>,
+    sun: Option<Vec3>,
+    cast: Option<crate::cast::Cast>,
     /// Draws submitted / culled in the last frame.
     pub last_draws: (u32, u32),
     /// Per pass of `draw` since `take_pass_times`: µs, draws, and the frames.
     pass_us: [u64; 5],
     pass_draws: [u64; 5],
     pass_frames: u32,
+    /// Microseconds since the last report: the NPC skaters' draws, the icons, the markers (the ribbons).
+    extra_us: [u64; 3],
     /// The world's movable props (template meshes) and their programs.
     props: Option<PropsGpu>,
     /// Object Dropper catalogue items loaded so far (by the app's key), and the catalogue's shared textures
@@ -444,7 +460,7 @@ pub struct SkinInstance<'a> {
     /// Per skin joint: root * joint global * inverse bind (at most `MAX_JOINTS`).
     pub palette: &'a [Mat4],
     pub alpha: f32,
-    /// Its root in the world: the skater is culled as a 2 m sphere around it.
+    /// Its root in the world: the skater (or a scene's object: the widest is a 4 m picnic table) is culled as a 2.6 m sphere around it.
     pub center: Vec3,
     /// Which of the NPC looks ([`Scene::load_npc_looks`]) it wears; None, or one not loaded: the player's mesh.
     pub look: Option<u8>,
@@ -547,6 +563,7 @@ struct PropsGpu {
 }
 
 /// One frame's inputs.
+#[derive(Clone, Copy)]
 pub struct Frame<'a> {
     pub view_proj: Mat4,
     pub eye: Vec3,
@@ -625,13 +642,20 @@ impl Scene {
                 white,
                 skater: None,
                 npc_skaters: Vec::new(),
+                actor: None,
                 park_gpu: None,
                 demo_gpu: None,
                 district: None,
+                water: None,
+                focus: None,
+                shadow: None,
+                sun: None,
+                cast: None,
                 last_draws: (0, 0),
                 pass_us: [0; 5],
                 pass_draws: [0; 5],
                 pass_frames: 0,
+                extra_us: [0; 3],
                 props: None,
                 catalog: Default::default(),
                 catalog_textures: Default::default(),
@@ -677,6 +701,34 @@ impl Scene {
             free_skater(g);
         }
         self.npc_skaters = looks.iter().map(|l| self.upload_look(&l.skater, &l.uv1, &l.opacity, &l.lighting, &l.decals)).collect();
+    }
+
+    /// Adds one NPC look (a cutscene's extra actor, Phase 5 CN2) after the loaded ones: its index.
+    pub fn add_npc_skater(&mut self, s: &Skater) -> u8 {
+        let g = self.upload_look(s, &[], &[], &[], &vita_pack::cas::Decals::default());
+        self.npc_skaters.push(g);
+        (self.npc_skaters.len() - 1) as u8
+    }
+
+    /// Frees the NPC looks past the first `len` (the cutscene's extras).
+    pub fn truncate_npc_looks(&mut self, len: usize) {
+        while self.npc_skaters.len() > len {
+            if let Some(g) = self.npc_skaters.pop() {
+                free_skater(g);
+            }
+        }
+    }
+
+    /// A cutscene actor (Phase 5 C11g), drawn with `Frame::palette` in the player's place until unloaded.
+    pub fn load_actor(&mut self, s: &Skater) {
+        self.unload_actor();
+        self.actor = Some(self.upload_look(s, &[], &[], &[], &vita_pack::cas::Decals::default()));
+    }
+
+    pub fn unload_actor(&mut self) {
+        if let Some(g) = self.actor.take() {
+            free_skater(g);
+        }
     }
 
     /// How many NPC looks are loaded.
@@ -727,7 +779,9 @@ impl Scene {
             let decal_textures = [0, 1, 2, 3, 4].map(|i| decals.textures[i].as_ref().map(|t| upload_texture(t)));
             let owned = textures.iter().copied().chain(opacity.iter().flatten().copied()).chain(decal_textures.iter().flatten().copied()).collect();
             println!("CAC decals: {} draws, textures {:?}, uv1 {}", draws.iter().filter(|d| d.decal != 0).count(), decal_textures, uv1_vbo.is_some());
-            SkaterGpu { vbo, uv1_vbo, ibo, draws, textures: owned, decal_textures, decal_rows: [[[0.0; 3]; 2]; 5] }
+            // The picture has no materials: all but the glasses' lenses.
+            let caster = crate::shadow::Caster::new(&s.vertex_data, draws.iter().filter(|d| !d.blend).map(|d| (d.first_index, d.index_count)).collect());
+            SkaterGpu { vbo, caster, uv1_vbo, ibo, draws, textures: owned, decal_textures, decal_rows: [[[0.0; 3]; 2]; 5] }
         }
     }
 
@@ -749,6 +803,16 @@ impl Scene {
 
     /// Clears to `background` and draws the skater alone (`frame.palette`): the customisation's preview.
     pub fn draw_skater_only(&mut self, frame: &Frame, background: [f32; 3]) {
+        self.draw_skater_cleared(frame, background, GL_CCW);
+    }
+
+    /// `draw_skater_only` for a vertically mirrored projection (a photo's texture target): the winding is mirrored too.
+    pub fn draw_skater_mirrored(&mut self, frame: &Frame, background: [f32; 3]) {
+        self.draw_skater_cleared(frame, background, GL_CW);
+        unsafe { glFrontFace(GL_CCW) };
+    }
+
+    fn draw_skater_cleared(&mut self, frame: &Frame, background: [f32; 3], front: GLenum) {
         self.upload_grade();
         unsafe {
             glClearColor(background[0], background[1], background[2], 1.0);
@@ -758,7 +822,7 @@ impl Scene {
             glDepthFunc(GL_LEQUAL);
             glDepthMask(GL_TRUE);
             glDisable(GL_BLEND);
-            glFrontFace(GL_CCW);
+            glFrontFace(front);
             glCullFace(GL_BACK);
             let vp = frame.view_proj.to_cols_array();
             if let Some(sk) = &self.skater {
@@ -982,7 +1046,7 @@ impl Scene {
             glFrontFace(GL_CCW);
             glCullFace(GL_BACK);
             let vp = frame.view_proj.to_cols_array();
-            self.last_draws = draw_park(set, self.white, &self.park, &self.park_mask, frame, &vp);
+            self.last_draws = draw_park(set, self.white, &Receivers::plain(&self.park, &self.park_mask), frame, &vp);
             if let Some(sk) = &self.skater {
                 self.skin_eye = frame.eye;
                 self.draw_skin(sk, frame.palette, 1.0, &vp);
@@ -1128,6 +1192,53 @@ impl Scene {
         if let Some(mut d) = self.district.take() {
             d.free();
         }
+    }
+
+    /// The world's water surfaces and LED boards, replacing any loaded ones (none: no water).
+    pub fn load_water(&mut self, surfaces: &vita_pack::water::Surfaces) {
+        if let Some(w) = self.water.take() {
+            w.free();
+        }
+        if !surfaces.chunks.is_empty() {
+            self.water = Some(crate::water::WaterGpu::new(surfaces));
+            self.grade_dirty = true;
+        }
+    }
+
+    /// The skater's shadow falls away from `sun` (towards it, unit); None: no shadow.
+    pub fn set_sun(&mut self, sun: Option<Vec3>) {
+        self.sun = sun;
+    }
+
+    /// Draws the picture of the skater's shadow, before the frame that reads it.
+    fn cast_shadow(&mut self, frame: &Frame) {
+        self.cast = None;
+        let (Some(sun), Some(sk)) = (self.sun, self.actor.as_ref().or(self.skater.as_ref())) else { return };
+        if frame.palette.is_empty() || (self.district.is_none() && self.park_gpu.is_none()) {
+            return;
+        }
+        let shadow = self.shadow.get_or_insert_with(|| {
+            self.grade_dirty = true;
+            crate::shadow::Shadow::new()
+        });
+        self.cast = shadow.draw(sun, &sk.caster, sk.vbo, sk.ibo, frame.palette);
+    }
+
+    /// `draw` with what lies beyond the blur's start out of focus.
+    pub fn draw_focused(&mut self, frame: &Frame, blur: Option<crate::focus::Blur>) {
+        self.cast_shadow(frame);
+        let Some(blur) = blur else {
+            if let Some(f) = self.focus.take() {
+                f.free();
+            }
+            return self.draw(frame);
+        };
+        let focus = self.focus.take().unwrap_or_else(crate::focus::Focus::new);
+        let far = Frame { view_proj: crate::math::with_near(&frame.view_proj, blur.start), ..*frame };
+        focus.capture(|| self.draw(&far));
+        self.draw(frame);
+        focus.apply(&frame.view_proj, blur);
+        self.focus = Some(focus);
     }
 
     /// Frees the loaded park (back to the Course).
@@ -1317,6 +1428,17 @@ impl Scene {
     }
 
     /// The colour grade from now on (`Grade::IDENTITY`: none).
+    /// A picture in place of a district texture (None: its own again); false without a district.
+    pub fn district_texture_override(&mut self, id: u32, picture: Option<Texture>) -> bool {
+        match self.district.as_mut() {
+            Some(d) => {
+                d.set_override(id, picture);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn set_grade(&mut self, grade: Grade) {
         if grade != self.grade {
             self.grade = grade;
@@ -1349,7 +1471,7 @@ impl Scene {
             &self.ped.program,
         ];
         unsafe {
-            for p in programs {
+            for p in programs.into_iter().chain(self.water.iter().flat_map(|w| w.programs())).chain(self.shadow.iter().flat_map(|s| s.programs())) {
                 glUseProgram(p.id);
                 glUniform4fv(p.uniform(c"grade"), 6, rows.as_ptr());
                 glUniform2f(p.uniform(c"gradeDepth"), depth[0], depth[1]);
@@ -1382,12 +1504,15 @@ impl Scene {
             };
             let (mut at, mut us, mut draws) = (std::time::Instant::now(), [0u64; 5], [0u32; 5]);
 
+            let shadow = self.shadow.as_ref().zip(self.cast.as_ref());
+            let park_programs = Receivers { plain: [&self.park, &self.park_mask], shadowed: shadow.map(|(s, c)| (&s.park, c)) };
+            let prop_programs = Receivers { plain: [&self.prop, &self.prop_mask], shadowed: shadow.map(|(s, c)| (&s.prop, c)) };
             if let Some(district) = &mut self.district {
-                self.last_draws = district.draw(&self.park, &self.park_mask, self.white, &frame.view_proj, frame.eye);
+                self.last_draws = district.draw(&park_programs, self.white, &frame.view_proj, frame.eye);
             } else if let Some(park) = &self.park_gpu {
                 // Until every texture is in, only the sky shows (no white flash).
                 self.last_draws = if park.uploaded == park.pending.len() {
-                    draw_park(park, self.white, &self.park, &self.park_mask, frame, &vp)
+                    draw_park(park, self.white, &park_programs, frame, &vp)
                 } else {
                     (0, 0)
                 };
@@ -1418,7 +1543,7 @@ impl Scene {
                         .map(|d| (d.horizon(), d.scale()))
                         .or(self.park_gpu.as_ref().map(|p| (p.horizon, p.scale)))
                         .unwrap_or((SKY, props.scale));
-                    let (submitted, culled) = draw_props(props, frame.props, self.white, &self.prop, &self.prop_mask, frame, &vp, horizon, scale);
+                    let (submitted, culled) = draw_props(props, frame.props, self.white, &prop_programs, frame, &vp, horizon, scale);
                     self.last_draws.0 += submitted;
                     self.last_draws.1 += culled;
                     draws[1] += submitted;
@@ -1432,7 +1557,7 @@ impl Scene {
                     .map(|d| (d.horizon(), d.scale()))
                     .or(self.park_gpu.as_ref().map(|p| (p.horizon, p.scale)))
                     .unwrap_or((SKY, KD));
-                let (submitted, culled) = draw_catalog(&self.catalog, frame.catalog, &self.prop, &self.prop_mask, frame, &vp, horizon, scale);
+                let (submitted, culled) = draw_catalog(&self.catalog, frame.catalog, &prop_programs, frame, &vp, horizon, scale);
                 self.last_draws.0 += submitted;
                 self.last_draws.1 += culled;
                 draws[1] += submitted;
@@ -1460,13 +1585,15 @@ impl Scene {
             mark(3, &mut at, &mut us, &mut draws, drawn + hand_drawn);
 
             // Skater and board, then the NPC skaters (their own looks, or the same mesh, and their own palettes).
+            let mut npc_us = 0u64;
             if let Some(sk) = &self.skater {
                 self.skin_eye = frame.eye;
-                self.draw_skin(sk, frame.palette, 1.0, &vp);
+                self.draw_skin(self.actor.as_ref().unwrap_or(sk), frame.palette, 1.0, &vp);
                 let planes = frustum(&frame.view_proj);
+                let npc_at = std::time::Instant::now();
                 for npc in frame.npcs {
                     let c = npc.center + Vec3::Y;
-                    if planes.iter().all(|p| p.truncate().dot(c) + p.w >= -2.0 * p.truncate().length()) {
+                    if planes.iter().all(|p| p.truncate().dot(c) + p.w >= -2.6 * p.truncate().length()) {
                         let look = npc.look.and_then(|l| self.npc_skaters.get(usize::from(l))).unwrap_or(sk);
                         self.draw_skin(look, npc.palette, npc.alpha, &vp);
                         self.last_draws.0 += 1;
@@ -1474,11 +1601,23 @@ impl Scene {
                         self.last_draws.1 += 1;
                     }
                 }
+                npc_us = npc_at.elapsed().as_micros() as u64;
+            }
+            self.extra_us[0] += npc_us;
+            if let Some(water) = &self.water {
+                let horizon = self.district.as_ref().map(|d| d.horizon()).or(self.park_gpu.as_ref().map(|p| p.horizon)).unwrap_or(SKY);
+                let scale = self.district.as_ref().map(|d| d.scale()).or(self.park_gpu.as_ref().map(|p| p.scale)).unwrap_or(0.0);
+                self.last_draws.0 += water.draw_boards(&frame.view_proj, frame.eye, horizon, scale / KD);
+                self.last_draws.0 += water.draw(&frame.view_proj, frame.eye, horizon);
             }
             self.draw_cars(frame, &vp, true);
             // The teleporter icons and the Object Dropper's markers, blended over everything.
+            let icons_at = std::time::Instant::now();
             self.draw_icons(frame.icons, frame.trails, &vp);
+            self.extra_us[1] += icons_at.elapsed().as_micros() as u64;
+            let markers_at = std::time::Instant::now();
             self.draw_markers(frame.markers, &vp);
+            self.extra_us[2] += markers_at.elapsed().as_micros() as u64;
             mark(4, &mut at, &mut us, &mut draws, 1 + frame.npcs.len() as u32);
             for i in 0..5 {
                 self.pass_us[i] += us[i];
@@ -1490,6 +1629,14 @@ impl Scene {
 
     /// The scene draw's passes since the last call, per frame: (ms, draws) for the world, the props, the cars, the
     /// peds and hand props, and the skaters with the rest (diagnostics).
+    /// The NPC skaters', icons' and markers' draw times per frame in ms since the last call (diagnostics; call before
+    /// `take_pass_times`, which resets the frame count).
+    pub fn take_extra_times(&mut self) -> [f32; 3] {
+        let frames = self.pass_frames.max(1) as f32;
+        let us = std::mem::take(&mut self.extra_us);
+        std::array::from_fn(|i| us[i] as f32 / 1000.0 / frames)
+    }
+
     pub fn take_pass_times(&mut self) -> Option<[(f32, f32); 5]> {
         let frames = std::mem::take(&mut self.pass_frames);
         let (us, draws) = (std::mem::take(&mut self.pass_us), std::mem::take(&mut self.pass_draws));
@@ -1840,14 +1987,14 @@ fn park_draw(d: &park_pack::Draw) -> ParkDraw {
 /// The movable props, each template's draws at the instance's pose (frustum-culled by the
 /// template's box moved by the pose). Fog and exposure as the world around them.
 #[allow(clippy::too_many_arguments)]
-fn draw_props(props: &PropsGpu, instances: &[PropInstance], white: GLuint, opaque: &ParkProgram, masked: &ParkProgram, frame: &Frame, vp: &[f32; 16], horizon: [f32; 3], scale: f32) -> (u32, u32) {
+fn draw_props(props: &PropsGpu, instances: &[PropInstance], white: GLuint, programs: &Receivers, frame: &Frame, vp: &[f32; 16], horizon: [f32; 3], scale: f32) -> (u32, u32) {
     let planes = frustum(&frame.view_proj);
     let (mut submitted, mut culled) = (0, 0);
     unsafe {
         glDisable(GL_CULL_FACE);
         glBindBuffer(GL_ARRAY_BUFFER, props.vbo);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, props.ibo);
-        let mut current: Option<bool> = None;
+        let mut current: Option<(bool, bool)> = None;
         for instance in instances {
             let Some((range, lo, hi)) = props.templates.get(usize::from(instance.template)) else { continue };
             let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -1861,18 +2008,20 @@ fn draw_props(props: &PropsGpu, instances: &[PropInstance], white: GLuint, opaqu
                 culled += 1;
                 continue;
             }
+            let reached = programs.reached(min, max);
             let model = instance.model.to_cols_array();
             for d in &props.draws[range.clone()] {
                 let is_masked = d.cutoff.is_some();
-                let p = if is_masked { masked } else { opaque };
-                if current != Some(is_masked) {
+                let p = programs.program(is_masked, reached);
+                if current != Some((is_masked, reached)) {
                     glUseProgram(p.program.id);
+                    programs.start(p);
                     glUniformMatrix4fv(p.viewproj, 1, GL_FALSE, vp.as_ptr());
                     glUniform3f(p.eye, frame.eye.x, frame.eye.y, frame.eye.z);
                     glUniform2f(p.fog, PARK_FOG[0], PARK_FOG[1]);
                     glUniform3f(p.horizon, horizon[0], horizon[1], horizon[2]);
                     glUniform1f(p.scale, scale);
-                    current = Some(is_masked);
+                    current = Some((is_masked, reached));
                 }
                 if let Some(location) = p.model {
                     glUniformMatrix4fv(location, 1, GL_FALSE, model.as_ptr());
@@ -1903,12 +2052,12 @@ fn draw_props(props: &PropsGpu, instances: &[PropInstance], white: GLuint, opaqu
 /// The Object Dropper's items: each item's draws at the instance's pose (frustum-culled by its box moved by the
 /// pose), with the props' programs.
 #[allow(clippy::too_many_arguments)]
-fn draw_catalog(items: &std::collections::HashMap<u32, CatalogItemGpu>, instances: &[CatalogInstance], opaque: &ParkProgram, masked: &ParkProgram, frame: &Frame, vp: &[f32; 16], horizon: [f32; 3], scale: f32) -> (u32, u32) {
+fn draw_catalog(items: &std::collections::HashMap<u32, CatalogItemGpu>, instances: &[CatalogInstance], programs: &Receivers, frame: &Frame, vp: &[f32; 16], horizon: [f32; 3], scale: f32) -> (u32, u32) {
     let planes = frustum(&frame.view_proj);
     let (mut submitted, mut culled) = (0, 0);
     unsafe {
         glDisable(GL_CULL_FACE);
-        let mut current: Option<bool> = None;
+        let mut current: Option<(bool, bool)> = None;
         for instance in instances {
             let Some(item) = items.get(&instance.key) else { continue };
             let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -1924,18 +2073,20 @@ fn draw_catalog(items: &std::collections::HashMap<u32, CatalogItemGpu>, instance
             }
             glBindBuffer(GL_ARRAY_BUFFER, item.vbo);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, item.ibo);
+            let reached = programs.reached(min, max);
             let model = instance.model.to_cols_array();
             for (d, albedo, lightmap) in &item.draws {
                 let is_masked = d.cutoff.is_some();
-                let p = if is_masked { masked } else { opaque };
-                if current != Some(is_masked) {
+                let p = programs.program(is_masked, reached);
+                if current != Some((is_masked, reached)) {
                     glUseProgram(p.program.id);
+                    programs.start(p);
                     glUniformMatrix4fv(p.viewproj, 1, GL_FALSE, vp.as_ptr());
                     glUniform3f(p.eye, frame.eye.x, frame.eye.y, frame.eye.z);
                     glUniform2f(p.fog, PARK_FOG[0], PARK_FOG[1]);
                     glUniform3f(p.horizon, horizon[0], horizon[1], horizon[2]);
                     glUniform1f(p.scale, scale);
-                    current = Some(is_masked);
+                    current = Some((is_masked, reached));
                 }
                 if let Some(location) = p.model {
                     glUniformMatrix4fv(location, 1, GL_FALSE, model.as_ptr());
@@ -2018,7 +2169,7 @@ fn draw_outlines(items: &std::collections::HashMap<u32, CatalogItemGpu>, instanc
     submitted
 }
 
-fn draw_park(park: &ParkGpu, white: GLuint, opaque: &ParkProgram, masked: &ParkProgram, frame: &Frame, vp: &[f32; 16]) -> (u32, u32) {
+fn draw_park(park: &ParkGpu, white: GLuint, programs: &Receivers, frame: &Frame, vp: &[f32; 16]) -> (u32, u32) {
     let planes = frustum(&frame.view_proj);
     let (mut submitted, mut culled) = (0, 0);
     let mut runs = Vec::new();
@@ -2026,22 +2177,24 @@ fn draw_park(park: &ParkGpu, white: GLuint, opaque: &ParkProgram, masked: &ParkP
         glDisable(GL_CULL_FACE);
         glBindBuffer(GL_ARRAY_BUFFER, park.vbo);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, park.ibo);
-        let mut current: Option<bool> = None;
+        let mut current: Option<(bool, bool)> = None;
         for (index, d) in park.draws.iter().enumerate() {
             if !visible(&planes, d.min, d.max) {
                 culled += 1;
                 continue;
             }
             let is_masked = d.cutoff.is_some();
-            let p = if is_masked { masked } else { opaque };
-            if current != Some(is_masked) {
+            let reached = programs.reached(d.min, d.max);
+            let p = programs.program(is_masked, reached);
+            if current != Some((is_masked, reached)) {
                 glUseProgram(p.program.id);
+                programs.start(p);
                 glUniformMatrix4fv(p.viewproj, 1, GL_FALSE, vp.as_ptr());
                 glUniform3f(p.eye, frame.eye.x, frame.eye.y, frame.eye.z);
                 glUniform2f(p.fog, PARK_FOG[0], PARK_FOG[1]);
                 glUniform3f(p.horizon, park.horizon[0], park.horizon[1], park.horizon[2]);
                 glUniform1f(p.scale, park.scale);
-                current = Some(is_masked);
+                current = Some((is_masked, reached));
             }
             if let (Some(location), Some(cutoff)) = (p.cutoff, d.cutoff) {
                 glUniform1f(location, cutoff);

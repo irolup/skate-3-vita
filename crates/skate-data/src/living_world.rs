@@ -95,6 +95,8 @@ pub struct LivingWorldTables {
     pub census: BTreeMap<String, CensusRecord>,
     /// `livingworld_census_ranges` records by name.
     pub ranges: BTreeMap<String, CensusRange>,
+    /// `livingworld_entities` rows' `scoring_entities` RefSpec (E356ED00ABF1D7F0) as the row's numeric name.
+    pub scoring: BTreeMap<String, String>,
 }
 
 fn circle(v: &Value) -> Option<CensusCircle> {
@@ -145,7 +147,10 @@ impl LivingWorldTables {
         if census.is_empty() || ranges.is_empty() {
             return Err(LivingWorldError::Tables("no census records or ranges".into()));
         }
-        Ok(Self { census, ranges })
+        let scoring = class("livingworld_entities").into_iter().flatten()
+            .filter_map(|(key, row)| Some((key.clone(), crate::attrib_hash::numeric_name(row["fields"]["scoring"]["key"].as_str()?))))
+            .collect();
+        Ok(Self { census, ranges, scoring })
     }
 
     /// Fill the data side of a population config (ranges); code defaults stay.
@@ -160,16 +165,18 @@ impl LivingWorldTables {
     }
 }
 
-/// Free-roam pool characters from `skater_profiles.json`. Characters that need a recruited
-/// teammate binding (`needs = recruited_save_slot`) are left out unless `bound` names them.
-pub fn skater_characters(json: &[u8], bound: &[&str]) -> Result<Vec<SkaterCharacter>, LivingWorldError> {
+/// Free-roam pool characters from `skater_profiles.json`. A teammate stand-in (`needs = recruited_save_slot`) carries
+/// its save slot (`teammate_index`); the pool takes it only while that slot has a look (`SkaterWorld::eligible`).
+pub fn skater_characters(json: &[u8]) -> Result<Vec<SkaterCharacter>, LivingWorldError> {
     let doc: Value = serde_json::from_slice(json).map_err(|e| LivingWorldError::Profiles(e.to_string()))?;
     let pool = doc["free_roam_pool"].as_array().ok_or_else(|| LivingWorldError::Profiles("no free_roam_pool".into()))?;
     let chars = &doc["characters"];
     let mut out = Vec::new();
     for key in pool.iter().filter_map(Value::as_str) {
         let c = &chars[key];
-        if c["needs"].as_str() == Some("recruited_save_slot") && !bound.contains(&key) {
+        let save_slot = (c["needs"].as_str() == Some("recruited_save_slot"))
+            .then(|| c["teammate_index"].as_u64().filter(|&n| n > 0).map(|n| n as u32));
+        if save_slot == Some(None) {
             continue;
         }
         // The runtime AI profile's line capability bytes +0x31 / +0x30 / +0x32 (`sub_8245FFD8`, b675), against line
@@ -181,6 +188,7 @@ pub fn skater_characters(json: &[u8], bound: &[&str]) -> Result<Vec<SkaterCharac
             pro_index: c["pro_index"].as_u64().map(|p| p as u32),
             capabilities: [capability("Hash_E01079D1A094B0C0"), capability("Hash_AACEBDA7CA734319"), capability("Hash_C36E34B4C619E868")],
             community: c["community"].as_bool().unwrap_or(false),
+            save_slot: save_slot.flatten(),
         });
     }
     Ok(out)
@@ -206,19 +214,52 @@ pub struct SkaterTrickProfiles {
     pub character_profile: BTreeMap<String, String>,
     /// [`PROFILE_SLOT_TRICKS`] by `ai_skater_profiles` record name.
     pub slot_tricks: BTreeMap<String, bool>,
+    /// The AI landing roll's skill ([`PROFILE_LANDING`] + [`PROFILE_LANDING_PER_HALF_TURN`]) by record name.
+    pub landing: BTreeMap<String, skate_core::living_world::npc_tricks::LandingSkill>,
 }
 
+/// `ai_skater_profiles` landing percentages for difficulty tiers 0, 1, 2 (layout +392 / +384 / +388 -> runtime +16 /
+/// +20 / +24; +28 reads +384 again), read by the AI landing roll `sub_82460460`.
+pub const PROFILE_LANDING: [&str; 3] = ["Hash_913D2B5F07880189", "Hash_F83A843573435E6C", "Hash_06025FDC568AA983"];
+/// Optional `ai_skater_profiles` factor per half turn of spin (runtime +40).
+pub const PROFILE_LANDING_PER_HALF_TURN: &str = "Hash_1DD7BEA0203DD57B";
+
 impl SkaterTrickProfiles {
+    /// The `ai_skater_profiles` record an NPC uses: its own (a challenge actor's ai_characters row, b993 §2), else its
+    /// look's `aiprofile` (free roam), else `default`.
+    pub fn profile_name<'a>(&'a self, character: &'a str, own: Option<&'a str>) -> &'a str {
+        own.or_else(|| self.character_profile.get(character).map(String::as_str)).unwrap_or("default")
+    }
+
     /// The table of a character: its `aiprofile` record, else `default`.
     pub fn for_character(&self, key: &str) -> Option<&TrickProfile> {
-        self.character_profile.get(key).and_then(|p| self.profiles.get(p)).or_else(|| self.profiles.get("default"))
+        self.table(self.profile_name(key, None))
+    }
+
+    /// A profile's trick table, else `default`'s.
+    pub fn table(&self, profile: &str) -> Option<&TrickProfile> {
+        self.profiles.get(profile).or_else(|| self.profiles.get("default"))
     }
 
     /// [`PROFILE_SLOT_TRICKS`] of a character's profile (else `default`'s; true when neither has it, the stock
     /// `default` value).
     pub fn slot_tricks_for(&self, key: &str) -> bool {
-        let profile = self.character_profile.get(key).filter(|p| self.slot_tricks.contains_key(*p)).map_or("default", |p| p.as_str());
-        self.slot_tricks.get(profile).copied().unwrap_or(true)
+        self.slot_tricks_of(self.profile_name(key, None))
+    }
+
+    /// [`PROFILE_SLOT_TRICKS`] of a profile (else `default`'s, else true).
+    pub fn slot_tricks_of(&self, profile: &str) -> bool {
+        self.slot_tricks.get(profile).or_else(|| self.slot_tricks.get("default")).copied().unwrap_or(true)
+    }
+
+    /// The landing skill of a character's profile (else `default`'s).
+    pub fn landing_for(&self, key: &str) -> Option<skate_core::living_world::npc_tricks::LandingSkill> {
+        self.landing_of(self.profile_name(key, None))
+    }
+
+    /// A profile's landing skill, else `default`'s.
+    pub fn landing_of(&self, profile: &str) -> Option<skate_core::living_world::npc_tricks::LandingSkill> {
+        self.landing.get(profile).or_else(|| self.landing.get("default")).copied()
     }
 }
 
@@ -250,7 +291,16 @@ pub fn skater_trick_profiles(json: &[u8]) -> Result<SkaterTrickProfiles, LivingW
         .filter_map(|(k, c)| c["aiprofile"].as_str().filter(|p| !p.is_empty()).map(|p| (k.clone(), p.to_owned())))
         .collect();
     let slot_tricks = records.iter().filter_map(|(name, r)| r["fields"][PROFILE_SLOT_TRICKS].as_bool().map(|b| (name.clone(), b))).collect();
-    Ok(SkaterTrickProfiles { profiles, character_profile, slot_tricks })
+    let landing = records
+        .iter()
+        .filter_map(|(name, r)| {
+            let f = &r["fields"];
+            let [a, b, c] = PROFILE_LANDING.map(|k| f[k].as_f64());
+            let per = f[PROFILE_LANDING_PER_HALF_TURN].as_f64().map(|v| v as f32);
+            Some((name.clone(), skate_core::living_world::npc_tricks::LandingSkill::new(a? as f32, b? as f32, c? as f32, per)))
+        })
+        .collect();
+    Ok(SkaterTrickProfiles { profiles, character_profile, slot_tricks, landing })
 }
 
 /// Population view of decoded lines: ambient lines only, start = node 0, heading from node 0
@@ -422,6 +472,8 @@ mod tests {
         let json = br#"{"version":1,"classes":{
             "livingworld_census":{"aletown":{"parent":"downtown","fields":{"entry":{"group":{"class":"livingworld_categorygroups","key":"aletown"},"max_population":15}}},
                                   "broken":{"parent":null,"fields":{}}},
+            "livingworld_entities":{"security_nsz02":{"parent":"regular","fields":{"scoring":{"class":"scoring_entities","key":"security_guard"}}},
+                                    "plain":{"parent":null,"fields":{}}},
             "livingworld_categorygroups":{"aletown":{"parent":null,"fields":{"categories":[{"category":{"class":"livingworld_entitycategories","key":"aletown"},"weight":1.0}]}}},
             "livingworld_census_ranges":{"pedestrians":{"parent":null,"fields":{
                 "circle_slow":{"spawn_inner":50.0,"spawn_outer":60.0,"cull":70.0,"forward_offset":0.0,"speed_kmh":45.0},
@@ -434,5 +486,7 @@ mod tests {
         t.apply_to(&mut cfg);
         assert_eq!(cfg.pedestrians.range.unwrap().slow.cull, 70.0);
         assert!(cfg.vehicles.range.is_none());
+        assert_eq!(t.scoring.get("security_nsz02"), Some(&crate::attrib_hash::numeric_name("security_guard")));
+        assert!(!t.scoring.contains_key("plain"));
     }
 }

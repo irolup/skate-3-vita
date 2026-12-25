@@ -33,6 +33,15 @@ pub fn set_thread_init(init: Init) {
     let _ = THREAD_INIT.set(init);
 }
 
+/// Asked before each prefetch load: false skips it (the game thread loads the bank when it is needed, as without a worker).
+/// The Vita answers false when the heap has no room: a prefetch is only an early read, and its ~1 MB allocation failing
+/// ended the game (device 3 Dec: "ALLOC FAILED 955644 bytes on audio-bank-prefetch").
+static ROOM: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+pub fn set_room(room: fn() -> bool) {
+    let _ = ROOM.set(room);
+}
+
 /// Prefetch a bank when the listener is this close to the edge of one of its emitters (m).
 pub(crate) const AHEAD: f32 = 60.0;
 /// Drop a prefetched, unused bank when the listener is this far from all its emitters (m).
@@ -179,6 +188,13 @@ fn spawn() -> Sender<Job> {
                     continue;
                 }
                 *stage = Stage::Running;
+            }
+            if ROOM.get().is_some_and(|room| !room()) {
+                if let Ok(mut stage) = slot.stage.lock() {
+                    *stage = Stage::Skip;
+                }
+                slot.ready.notify_all();
+                continue;
             }
             // A failed or panicking load is left to the game thread, which then fails the same
             // way it always did.

@@ -27,6 +27,8 @@ pub const OFFLINE_PROFILE_SCREEN: &str = "f17ccf55ee91b4f7";
 /// 34, template 13 `main/freeskate_options.swf`, b548 / b564).
 pub const SPAWN_SKATER_SCREEN: &str = "6abd6ed78ce7e627";
 pub const FREE_SKATE_SCREEN: &str = "898675eacd78bf05";
+/// FE 26 Music Player (Phase 5 C12; upstream `fe_backdrop::MUSIC_PLAYER_SCREEN`).
+pub const MUSIC_PLAYER_SCREEN: &str = "74d4d64c4784bca1";
 /// The loading screen (TU3 FE 52, template 131 `main/tiploader.swf`, key hash64("tiploader"), b581).
 pub const LOADING_SCREEN: &str = "e1fa207da2bdf61a";
 

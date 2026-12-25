@@ -12,11 +12,14 @@ pub(crate) struct BipedWorld<'a> {
     pub props: Option<&'a skate_core::physics::board_world::BoardWorld>,
     /// The traffic cars as moving solids (Ground pool, after the map's own; b648).
     pub vehicles: Option<&'a crate::modding::bridge::MovingQueries>,
+    /// The shared rail query (`82C1EAD8`): a park's, the placed pieces', the props' and the cars' rails, which the edge
+    /// searches ask after the map's own (without them a park's quarter pipe has no coping to drop in from).
+    pub rails: Option<crate::grind_world::RailView<'a>>,
 }
 
 impl<'a> From<&'a skate_core::physics::board_world::BoardWorld> for BipedWorld<'a> {
     fn from(map: &'a skate_core::physics::board_world::BoardWorld) -> Self {
-        Self { map, props: None, vehicles: None }
+        Self { map, props: None, vehicles: None, rails: None }
     }
 }
 

@@ -59,10 +59,23 @@ pub const DROPPED_ID_BASE: u32 = 0x6000_0000;
 /// The park spawner's id (one below the dropped items': no layout piece or runtime prop has it).
 pub const SPAWNER_ID: u32 = DROPPED_ID_BASE - 1;
 
+/// The id a lesson's script knows an item by (Terrain.IsInVolume, GetSelectedItemTerrainID): a dropped item counts from
+/// 1,000,000 (a Lua number is exact to 16 million; [`DROPPED_ID_BASE`] is not), the others keep theirs.
+pub fn terrain_of(scene_id: u32) -> u32 {
+    if scene_id >= DROPPED_ID_BASE { 1_000_000 + (scene_id - DROPPED_ID_BASE).min(999_999) } else { scene_id }
+}
+
+/// The scene id of a terrain id ([`terrain_of`]'s inverse).
+pub fn scene_of(terrain_id: u32) -> u32 {
+    if (1_000_000..2_000_000).contains(&terrain_id) { DROPPED_ID_BASE + (terrain_id - 1_000_000) } else { terrain_id }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub items: Vec<Placed>,
     next: u32,
+    /// Items the editor cannot pick up (a lesson locks the pieces around its exercise: Terrain.Lock and friends).
+    pub locked: std::collections::BTreeSet<u32>,
 }
 
 impl Scene {
@@ -75,7 +88,7 @@ impl Scene {
                 Placed { id: piece, item, position, rotation, scale, origin: Origin::Authored { piece, position, rotation, scale }, tint: 0 }
             })
             .collect();
-        Self { items, next: DROPPED_ID_BASE }
+        Self { items, next: DROPPED_ID_BASE, locked: Default::default() }
     }
 
     pub fn get(&self, id: u32) -> Option<&Placed> {
@@ -92,7 +105,7 @@ impl Scene {
     /// plane. NOT RETAIL YET: retail highlights the item its cursor ray meets.
     pub fn pick(&self, catalog: &Catalog, at: Vec3) -> Option<u32> {
         let mut best: Option<(f32, u32)> = None;
-        for p in &self.items {
+        for p in self.items.iter().filter(|p| !self.locked.contains(&p.id)) {
             let Some(item) = catalog.item(&p.item) else { continue };
             let [lo, hi] = item.cost.bounds;
             let local = (p.rotation.inverse() * (at - p.position)) / p.scale;
@@ -113,6 +126,18 @@ impl Scene {
         if let Some(p) = self.items.iter_mut().find(|p| p.id == id) {
             p.tint = tint;
         }
+    }
+
+    /// The id the next dropped item gets (a new item in hand is known by it before it is placed).
+    pub fn next_id(&self) -> u32 {
+        self.next.max(DROPPED_ID_BASE)
+    }
+
+    /// Adds a dropped item under an id of the caller's (a lesson's Terrain.Spawn answers it before the piece stands).
+    pub fn drop_item_as(&mut self, id: u32, item: &str, position: Vec3, rotation: Quat) -> u32 {
+        self.items.retain(|p| p.id != id);
+        self.items.push(Placed { id, item: item.to_owned(), position, rotation, scale: Vec3::ONE, origin: Origin::Dropped, tint: 0 });
+        id
     }
 
     pub fn drop_item(&mut self, item: &str, position: Vec3, rotation: Quat) -> u32 {
@@ -136,22 +161,5 @@ impl Scene {
         let before = self.items.len();
         self.items.retain(|p| p.id != id);
         self.items.len() != before
-    }
-
-    /// Retail's reset (82C4B780): an authored piece goes back on its layout pose; a dropped item is removed. Returns
-    /// whether the item is still there.
-    pub fn reset(&mut self, id: u32) -> bool {
-        match self.get(id).map(|p| p.origin) {
-            Some(Origin::Authored { position, rotation, .. }) => {
-                // (The scale never changes in the editor.)
-                self.set_pose(id, position, rotation);
-                true
-            }
-            Some(Origin::Dropped) => {
-                self.remove(id);
-                false
-            }
-            None => false,
-        }
     }
 }

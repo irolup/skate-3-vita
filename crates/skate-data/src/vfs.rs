@@ -83,6 +83,7 @@ fn lookup(path: &Path) -> Option<Entry> {
 
 fn read_disk(pack: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
+    crate::io_gate::defer_to_urgent(std::time::Duration::from_millis(1500));
     let _foreground = crate::io_gate::foreground();
     let started = std::time::Instant::now();
     let mut file = std::fs::File::open(pack)?;
@@ -119,6 +120,7 @@ pub fn read_into(path: &Path, buffer: &mut Vec<u8>) -> io::Result<()> {
             buffer.copy_from_slice(&bytes[range]);
         }
         Some(Entry::Disk(pack, offset, len)) => {
+            crate::io_gate::defer_to_urgent(std::time::Duration::from_millis(1500));
             let _foreground = crate::io_gate::foreground();
             let started = std::time::Instant::now();
             let mut file = std::fs::File::open(&*pack)?;

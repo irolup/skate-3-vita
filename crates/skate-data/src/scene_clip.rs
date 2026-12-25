@@ -41,6 +41,33 @@ impl SceneClip {
     /// A bank's clip by name (case ignored), or its first clip: the customisation's banks
     /// (`anim/cac_edit_<gender>.abin`) hold its stands and single poses on the same hierarchy and pose.
     pub fn parse_named(bytes: Vec<u8>, name: Option<&str>) -> Result<Self, String> {
+        Self::parse_parts(bytes, name, None).map(|(clip, _)| clip)
+    }
+
+    /// A layer bank (miscload's `gesture/cac_<gender>_<name>.abin`): the first clip added onto `bind` (the skeleton's
+    /// bind pose, [`Self::parse_bind`] of the base bank; bones matched by name), and per bone whether a clip part
+    /// drives it (the rest is left to the base clip).
+    pub fn parse_layer(bytes: Vec<u8>, bind: &SceneClip) -> Result<(Self, Vec<bool>), String> {
+        Self::parse_parts(bytes, None, Some(bind))
+    }
+
+    /// The bank's stored pose alone (the skeleton's bind pose a clip's deltas add onto), as a one-frame clip.
+    pub fn parse_bind(bytes: Vec<u8>) -> Result<Self, String> {
+        let bank = Bank::parse(bytes).map_err(|e| e.to_string())?;
+        let hierarchy = bank.hierarchy().ok_or("Scene clip has no hierarchy")?;
+        let (header, pose) = bank.records().iter().find_map(|r| match &r.data {
+            RecordData::Pose(p) => Some((r.header.clone(), p.clone())),
+            _ => None,
+        }).ok_or("Scene clip bank has no pose")?;
+        if header.codec() != Codec::Raw {
+            return Err(format!("{}: pose codec {:?} is not RAW", header.name, header.codec()));
+        }
+        let identity = [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0].map(f32::to_bits);
+        let (mut frames, _) = fill(&bank, &pose.parts, 1, vec![vec![identity; hierarchy.bone_count as usize]], true)?;
+        Ok(Self { name: header.name.clone(), bone_names: hierarchy.bone_names.clone(), parents: hierarchy.parents.clone(), fps: 30.0, frames: vec![frames.remove(0)] })
+    }
+
+    fn parse_parts(bytes: Vec<u8>, name: Option<&str>, layer: Option<&SceneClip>) -> Result<(Self, Vec<bool>), String> {
         let bank = Bank::parse(bytes).map_err(|e| e.to_string())?;
         let hierarchy = bank.hierarchy().ok_or("Scene clip has no hierarchy")?;
         let bones = hierarchy.bone_count as usize;
@@ -71,20 +98,37 @@ impl SceneClip {
             return Err(format!("{}: invalid frame rate", header.name));
         }
         let identity = [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0].map(f32::to_bits);
-        let base = fill(&bank, &pose.parts, 1, vec![vec![identity; bones]], true)
-            .map_err(|e| format!("{} pose: {e}", header.name))?
-            .remove(0);
-        let deltas = fill(&bank, &clip.parts, count as usize, vec![vec![identity; bones]; count as usize], false)
+        let seed: Vec<SampleWords> = hierarchy.bone_names.iter().map(|n| layer
+            .and_then(|b| b.bone_names.iter().position(|m| m.eq_ignore_ascii_case(n)).and_then(|j| b.frames.first()?.get(j).copied()))
+            .unwrap_or(identity)).collect();
+        // A layer's clip adds onto the skeleton's bind pose (`layer`, the base bank's pose), not onto its own bank's
+        // pose: with its own the gestures start and end with the arms up, on the bind pose they go down, out, down as
+        // in the PS3 recording [measured: test every_gesture_bank_parses_as_a_scene_clip].
+        let (mut base, posed) = match layer {
+            Some(_) => (vec![seed], vec![false; hierarchy.parts.len()]),
+            None => fill(&bank, &pose.parts, 1, vec![seed], true).map_err(|e| format!("{} pose: {e}", header.name))?,
+        };
+        let base = base.remove(0);
+        let (deltas, moved) = fill(&bank, &clip.parts, count as usize, vec![vec![identity; bones]; count as usize], false)
             .map_err(|e| format!("{}: {e}", header.name))?;
+        let mut driven = vec![false; bones];
+        for (slot, layout) in hierarchy.parts.iter().enumerate() {
+            if posed[slot] || moved[slot] {
+                let start = usize::try_from(layout.sqt_offset).unwrap_or(usize::MAX);
+                for d in driven.iter_mut().skip(start).take(layout.bone_count as usize) {
+                    *d = true;
+                }
+            }
+        }
         let frames = deltas.into_iter().map(|frame| frame.into_iter().zip(&base)
             .map(|(delta, pose)| words(add(sqt(delta), sqt(*pose), true))).collect()).collect();
-        Ok(Self {
+        Ok((Self {
             name: header.name.clone(),
             bone_names: hierarchy.bone_names.clone(),
             parents: hierarchy.parents.clone(),
             fps,
             frames,
-        })
+        }, driven))
     }
     pub fn duration(&self) -> f32 {
         self.frames.len() as f32 / self.fps
@@ -99,9 +143,10 @@ fn fill(
     count: usize,
     mut frames: Vec<Vec<SampleWords>>,
     complete: bool,
-) -> Result<Vec<Vec<SampleWords>>, String> {
+) -> Result<(Vec<Vec<SampleWords>>, Vec<bool>), String> {
     let hierarchy = bank.hierarchy().unwrap();
     let mut assigned = vec![false; hierarchy.parts.len()];
+    let mut filled = vec![false; hierarchy.parts.len()];
     for part in parts.iter().filter_map(|p| p.part.as_ref()) {
         let slot = ((part.header_word & 0x3f) >> 1) as usize;
         let layout = hierarchy.parts.get(slot).ok_or("Part slot outside hierarchy")?;
@@ -114,6 +159,7 @@ fn fill(
         if part.compressed_size == 0 {
             continue;
         }
+        filled[slot] = true;
         let decoder = RawDecoder::new(
             bank.bytes(),
             part.offset,
@@ -148,7 +194,7 @@ fn fill(
     if frames.iter().flatten().flatten().any(|w| !f32::from_bits(*w).is_finite()) {
         return Err("nonfinite RAW sample".into());
     }
-    Ok(frames)
+    Ok((frames, filled))
 }
 
 /// Diagnostic: parses the installed Trick Guide scene (`SKATE3_TRICK_GUIDE_SCENE=<assets>/private/hud/scene`).

@@ -12,10 +12,11 @@ clone() { # url dir commit [ref to fetch first]
     echo "cloned: $2 @ $3"
 }
 
-# skate-3-rust-engine at 3d14a7bb, a commit of its pull request #52 (the living world: traffic,
-# pedestrians, AI skaters). The port and its data converter are built against it. The commit is
-# not on a branch, so it is fetched from the pull request.
-clone https://github.com/SK8-ENGINE/skate-3-rust-engine "$parent/skate-3-rust-engine" 3d14a7bb pull/52/head
+# skate-3-rust-engine at 3a099ce9, a commit of its pull request #68 (career mode and challenges, on top of
+# pull request #52's living world: traffic, pedestrians, AI skaters). The port and its data converter are
+# built against it. The commit is not on a branch, so it is fetched by its full id.
+engine=3a099ce93cb6dd3191660ef1f02b87fa34b7724d
+clone https://github.com/SK8-ENGINE/skate-3-rust-engine "$parent/skate-3-rust-engine" $engine $engine
 
 mkdir -p "$parent/vita-rust"
 clone https://github.com/vita-rust/cargo-vita        "$parent/vita-rust/cargo-vita"        c6bbf22

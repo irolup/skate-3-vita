@@ -64,6 +64,8 @@ pub struct Scene<'a> {
     pub static_edges: &'a [Segment],
     /// The map's static edges read in place (`with_world_scene`), after `static_edges`.
     pub static_metadata: &'a [skate_core::physics::board_world::query_metadata::EdgeSegment],
+    /// The shared query's rails after the map's (`BipedWorld::rails`).
+    pub rails: Option<crate::grind_world::RailView<'a>>,
     pub primary_edges: PrimaryEdges<'a>,
     pub indexed_edges: &'a [IndexedEdgeBody<'a>],
 }

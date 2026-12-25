@@ -5,14 +5,19 @@ use vita_pack::texture::{Format, Texture};
 
 pub const MAX_SIDE: u32 = 256;
 
-fn side(v: u32) -> u32 {
-    let v = v.clamp(1, MAX_SIDE);
+fn side(v: u32, max: u32) -> u32 {
+    let v = v.clamp(1, max);
     if v.is_power_of_two() { v } else { v.next_power_of_two() / 2 }
 }
 
 pub fn bake(rgba: &[u8], width: u32, height: u32, format: Format) -> Result<Texture, String> {
+    bake_within(rgba, width, height, format, MAX_SIDE)
+}
+
+/// [`bake`] with another limit for the sides.
+pub fn bake_within(rgba: &[u8], width: u32, height: u32, format: Format, max: u32) -> Result<Texture, String> {
     let source = RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or("texture size does not match its pixels")?;
-    let (w, h) = (side(width), side(height));
+    let (w, h) = (side(width, max), side(height, max));
     let mut level = if (w, h) == (width, height) {
         source
     } else {

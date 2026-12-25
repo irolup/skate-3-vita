@@ -1,0 +1,24 @@
+[package]
+build = "build.rs"
+name = "movie-spike"
+description = "Phase 5 C11f F1 spike: the Vita's hardware H.264 decoder on a baked movie (ms per frame, memory, drops)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "vita")'.dependencies]
+vita-render = { path = "../../crates/vita-render" }
+vita-movie = { path = "../../crates/vita-movie" }
+vitasdk-sys = { version = "0.3.3", features = ["SceVideodec_stub", "SceSysmem_stub", "SceGxm_stub", "SceCtrl_stub", "SceKernelThreadMgr_stub", "SceProcessmgr_stub", "SceLibKernel_stub", "SceAudio_stub"] }
+vita-newlib-shims = "0.3.1"
+
+# Installed as its own test app (scripts/vita-run.py style); build_std must match the other crates (cargo-vita).
+[package.metadata.vita]
+title_id = "SKTV00005"
+title_name = "skate movie spike"
+build_std = "std,panic_abort,panic_unwind"
+
+[package.metadata.vita.profile.release]
+strip_symbols = false

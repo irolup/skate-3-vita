@@ -443,6 +443,26 @@ pub struct CacData {
     pub fallback: [SkaterRecord; 2],
 }
 
+impl CacData {
+    /// The head shot of a saved skater (teammate card and preset list photos): the head page's camera on the standing
+    /// spot with the record's stand.
+    pub fn portrait(&self, record: &SkaterRecord) -> Option<Preview> {
+        self.standing("head", record.posture, record.gender)
+    }
+
+    /// A whole skater on the standing spot, as the customisation opens (skate_vita: Free Play's skater list).
+    pub fn full_body(&self, posture: u32, gender: Gender) -> Option<Preview> {
+        self.standing("standing", posture, gender)
+    }
+
+    fn standing(&self, camera: &str, posture: u32, gender: Gender) -> Option<Preview> {
+        let camera = self.vault.camera(camera)?.clone();
+        let body = self.vault.body("standing")?;
+        let stand = self.vault.stand(posture).unwrap_or(&body.anim).to_owned();
+        Some(Preview { camera, position: body.position, heading: body.heading.to_radians(), stand, gender })
+    }
+}
+
 /// The preview: retail's camera row, the skater's spot on the set and heading (radians about up), its stand.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preview {
@@ -591,6 +611,11 @@ impl Cac {
     /// Opened on a skater (825FB0F8), on Edit Skater (825FAFF0, mode 0). `unlocks` limits the gestures (82600AF8).
     pub fn open(record: SkaterRecord, unlocks: &UnlockStore, data: Option<Arc<CacData>>) -> Self {
         let gestures = (0..FRESH_GESTURES.len() as u32).filter(|&i| unlocks.has(UnlockKind::Gestures, FRESH_GESTURES[i as usize], true)).collect();
+        // The installed DLC packages' clothing unlocks come from their `.unlock` files at boot (the content table).
+        let mut store = unlocks.clone();
+        for name in data.iter().flat_map(|d| d.vault.dlc_unlocks.iter()) {
+            store.grant_hash(crate::unlocks::Table::Content, UnlockKind::ClothingUnlock, crate::unlocks::hash(name));
+        }
         Self {
             data,
             group: 2,
@@ -601,7 +626,7 @@ impl Cac {
             genders: [None, None],
             camera: "standing".into(),
             body: "standing",
-            unlocks: unlocks.clone(),
+            unlocks: store,
             category: None,
             highlight: None,
             hover: None,
@@ -803,7 +828,7 @@ impl Cac {
     }
 
     /// A thumbnail's state (825FF5E8): `owned` when it or one of its variants is worn, `locked`, `dlc` for an installed
-    /// DLC item (825F4500: no DLC here, so never), else `none`.
+    /// DLC item (825F4500: its row has a `DlcID`; the bake keeps the installed packs' rows only), else `none`.
     fn part_state(&self, slot: Slot, item: Worn) -> &'static str {
         let Some(data) = &self.data else { return "none" };
         let worn = self.record.worn[slot as usize];
@@ -812,6 +837,9 @@ impl Cac {
         }
         if self.locked(slot, item) {
             return "locked";
+        }
+        if self.row_of(slot, item).is_some_and(|r| data.catalog.text_of(r, Field::DlcID) != "") {
+            return "dlc";
         }
         "none"
     }
@@ -2197,6 +2225,7 @@ mod tests {
                 postures: vec![("posture_normal".into(), "CAS_Stand".into()), ("posture_stiff".into(), "CAS_Stand_Stiff".into())],
                 hidden_clothing: Vec::new(),
                 hidden_sponsors: vec!["cac_promo_drpepper1".into()],
+                dlc_unlocks: Vec::new(),
                 tattoo_categories: vec![
                     crate::cas_rules::TattooCategory { text: "1".into(), untagged: true },
                     crate::cas_rules::TattooCategory { text: "2".into(), untagged: false },

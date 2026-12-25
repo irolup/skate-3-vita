@@ -1,4 +1,5 @@
 // skate vita retail HUD (APT movie): the movie's stage coordinates to clip space.
+// The colour transform (multiply, add) is per vertex, so draws of one texture join one batch whatever their colours.
 // stage = (scale, offset x, offset y) from stage pixels to screen pixels.
 uniform float3 stage;
 uniform float2 screen; // width, height in pixels
@@ -6,10 +7,16 @@ uniform float2 screen; // width, height in pixels
 void main(
 	float2 aPosition,
 	float2 aTexcoord,
+	float4 aMultiply,
+	float4 aAdd,
 	float2 out vTexcoord : TEXCOORD0,
+	float4 out vMultiply : TEXCOORD1,
+	float4 out vAdd : TEXCOORD2,
 	float4 out gl_Position : POSITION
 ) {
 	float2 p = aPosition * stage.x + stage.yz;
 	gl_Position = float4(p.x / screen.x * 2.0f - 1.0f, 1.0f - p.y / screen.y * 2.0f, 0.0f, 1.0f);
 	vTexcoord = aTexcoord;
+	vMultiply = aMultiply;
+	vAdd = aAdd;
 }

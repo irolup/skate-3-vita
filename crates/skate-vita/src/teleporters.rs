@@ -184,6 +184,16 @@ impl Teleporters {
         self.list.iter().find_map(|t| t.indicator.as_ref().map(|p| p.key.as_str()))
     }
 
+    /// Phase 5 C11b: the exit a graph's Teleport names. The locator itself when a teleporter has it; the career's
+    /// `tele_start_to_chan_dest_locator_01` is not exported, so any other falls back to the school teleporter's exit on
+    /// the district's map (**NOT RETAIL YET [inferred]**: where the school's exit lands is where the career leaves it).
+    pub fn exit_for(&self, locator: &str, map: &str) -> Option<&Exit> {
+        let exits = || self.list.iter().flat_map(|t| t.exits.iter());
+        exits().find(|e| e.locator == locator)
+            .or_else(|| self.list.iter().filter(|t| t.id == "tele_school_to_world").flat_map(|t| &t.exits).find(|e| e.map.eq_ignore_ascii_case(map)))
+            .or_else(|| exits().find(|e| e.map.eq_ignore_ascii_case(map)))
+    }
+
     /// The prompt's title while the skater is inside and not asked yet.
     pub fn prompt(&self) -> Option<&str> {
         self.inside.filter(|_| self.phase == Phase::Waiting).map(|i| self.list[i].title.as_str())

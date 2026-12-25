@@ -32,6 +32,10 @@ pub mod movie_state {
     /// skate_vita (P1): the camera zoom text changed (kUpdateZoom), and what the playhead is over in the timeline:
     /// a clip marker, a clip, a camera key.
     pub const UPDATE_ZOOM: i32 = 11;
+    /// The Create pack's screen (`replay_editor3`; the movie sets its values itself): the edit channel changed (Y,
+    /// kUpdateMode) and the tint component cursor moved (kRefreshTint).
+    pub const UPDATE_MODE: i32 = 23;
+    pub const REFRESH_TINT: i32 = 24;
     pub const OVER_CLIP_MARKER: i32 = 1006;
     pub const OVER_CLIP: i32 = 1007;
     pub const OVER_KEY_MARKER: i32 = 1009;
@@ -55,6 +59,22 @@ pub enum Over {
     Clip,
     Marker,
     Key,
+}
+
+/// The Create pack's edit channels' label ids (`GetModeText`), by channel.
+pub const CHANNEL_LABELS: [&str; 7] = [
+    "ID_REPLAYEDITOR_CHANNEL_CAMERA",
+    "ID_REPLAYEDITOR_CHANNEL_SPEED",
+    "ID_REPLAYEDITOR_CHANNEL_SHAKE",
+    "ID_REPLAYEDITOR_CHANNEL_BRIGHTNESS",
+    "ID_REPLAYEDITOR_CHANNEL_CONTRAST",
+    "ID_REPLAYEDITOR_CHANNEL_SATURATE",
+    "ID_REPLAYEDITOR_CHANNEL_TINT",
+];
+
+/// A tint component as the slider's notch 0..10 (retail snaps it to steps of 25 with k = 0.04, `8250B0B8`).
+fn tint_notch(value: i32) -> f64 {
+    f64::from((f64::from(value) * 0.04 + 0.5) as i32)
 }
 
 /// What the screen reads from the replay each frame (a serialisable snapshot).
@@ -94,6 +114,14 @@ pub struct ReplayScreenFeed {
     pub row: u32,
     pub speed: i32,
     pub shake: i32,
+    /// The Create pack's screen (`replay_editor3`): the edit channel (`GetMode`, 0 camera, 1 speed, 2 shake, 3 brightness,
+    /// 4 contrast, 5 saturation, 6 tint), its raw value (`GetModeValue`, -1 off the look channels) and slider notch
+    /// (`GetModeSliderValue`), the tint component cursor (`GetCurrentTint`) and the four components (raw 0..250).
+    pub channel: u32,
+    pub mode_value: i32,
+    pub mode_slider: i32,
+    pub tint: u32,
+    pub tints: [i32; 4],
     /// P1: the camera zoom text ("Zoom 35 mm") and what the playhead is over.
     pub zoom: String,
     pub over: Over,
@@ -170,9 +198,15 @@ impl ReplayMenuHost {
             if l.row != feed.row {
                 self.states.push(REFRESH_EFFECTS);
             }
-            if l.speed != feed.speed || l.shake != feed.shake {
+            if l.tint != feed.tint {
+                self.states.push(REFRESH_TINT);
+            }
+            if l.speed != feed.speed || l.shake != feed.shake || l.mode_value != feed.mode_value || l.tints != feed.tints {
                 self.states.push(UPDATE_EFFECTS);
             }
+        }
+        if last.as_ref().is_some_and(|l| l.channel != feed.channel) {
+            self.states.push(UPDATE_MODE);
         }
         if feed.mode == mode::CAMERA && last.as_ref().is_some_and(|l| l.mode == mode::CAMERA && l.zoom != feed.zoom) {
             self.states.push(UPDATE_ZOOM);
@@ -243,6 +277,20 @@ impl ReplayMenuHost {
             "GetStartHeadPosition" => Value::Number(f64::from(feed.heads.0)),
             "GetEndHeadPosition" => Value::Number(f64::from(feed.heads.1)),
             "GetCameraZoomString" => Value::Text(feed.zoom.clone()),
+            // The Create pack's screen (`replay_editor3`; b410 / b411): the edit channel and its label id, the channel's raw
+            // value and slider notch, the tint cursor, the selected component raw, and each component as a notch (snapped to
+            // 25, `8250B0B8`: (v * 0.04 + 0.5) truncated).
+            "GetMode" => Value::Number(f64::from(feed.channel)),
+            "GetModeText" => Value::Text(CHANNEL_LABELS.get(feed.channel as usize).copied().unwrap_or("ID_REPLAYEDITOR_CHANNEL_SETTING").into()),
+            "GetModeValue" => Value::Number(f64::from(feed.mode_value)),
+            "GetModeSliderValue" => Value::Number(f64::from(feed.mode_slider)),
+            "GetCurrentTint" => Value::Number(if feed.channel == 6 { f64::from(feed.tint) } else { -1.0 }),
+            "GetCurrentTintValue" => Value::Number(if feed.channel == 6 { f64::from(feed.tints[feed.tint as usize % 4]) } else { -1.0 }),
+            "GetCurrentSliderTintValue" => Value::Number(tint_notch(feed.tints[feed.tint as usize % 4])),
+            "GetRedTintValue" => Value::Number(tint_notch(feed.tints[0])),
+            "GetGreenTintValue" => Value::Number(tint_notch(feed.tints[1])),
+            "GetBlueTintValue" => Value::Number(tint_notch(feed.tints[2])),
+            "GetAlphaTintValue" => Value::Number(tint_notch(feed.tints[3])),
             _ => return None,
         })
     }
@@ -257,7 +305,8 @@ pub fn timeline_draws(placeholder: &crate::fe::apt_scene::Draw, feed: &ReplayScr
     use crate::fe::apt_scene::{Draw, Vertex};
     let look = TimelineLook::default();
     let mut out = Vec::new();
-    if feed.instant || placeholder.vertices.len() < 3 {
+    // Retail draws the strip only while the panel is up (82509B80, the flag at +0x23c): L3 hides it with the rest.
+    if feed.instant || !feed.panel || placeholder.vertices.len() < 3 {
         return out;
     }
     let [o, px, py] = [0, 1, 2].map(|i| placeholder.vertices[i].position);
@@ -429,6 +478,7 @@ mod tests {
             keys: vec![0.5],
             segments: vec![(0.0, 0), (0.5, 3)],
             head_fractions: (0.0, 0.75),
+            panel: true,
             ..Default::default()
         };
         let draws = timeline_draws(&placeholder, &feed);
@@ -436,6 +486,9 @@ mod tests {
         assert_eq!(draws[1].vertices[0].position, [100.0 + 0.5 * 817.0, 503.0]);
         assert_eq!(draws[1].vertices[1].position[0], 100.0 + 0.75 * 817.0, "the last band ends at the Out point");
         assert!(draws[2].texture.ends_with("texture/key_default"));
+        feed.panel = false;
+        assert!(timeline_draws(&placeholder, &feed).is_empty(), "hidden with the panel");
+        feed.panel = true;
         feed.instant = true;
         assert!(timeline_draws(&placeholder, &feed).is_empty(), "nothing in instant mode");
     }

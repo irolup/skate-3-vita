@@ -23,7 +23,10 @@ impl Natives for Host {
 }
 
 /// The menu set's minimap icon images (`texture/<name>`) the minimap draws, keyed [`TEXTURE_PREFIX`]`<name>`.
-pub const TEXTURES: [&str; 2] = ["north_pointer", "mini_skater"];
+pub const TEXTURES: [&str; 5] = ["north_pointer", "mini_skater", "mini_gate", "mini_gate_next", "mini_gate_final"];
+/// The challenges' icons (Phase 5 CM3a; the menu set's `mini_*` images, loaded when present).
+pub const CHALLENGE_TEXTURES: [&str; 15] = ["mini_spotfound", "mini_spotowned", "mini_spotkilled", "mini_tutorial", "mini_deathrace", "mini_street", "mini_vert",
+    "mini_demo", "mini_follow", "mini_spotfilm", "mini_spotphoto", "mini_hom", "mini_1up", "mini_activities", "mini_pro"];
 pub const TEXTURE_PREFIX: &str = "minimap:";
 /// The north pointer quad in map units (+-16 x +-100, 0x8232F9C0..0x8232F9FF; b571), scaled like the icons.
 const NEEDLE_UNITS: [f32; 2] = [32.0, 200.0];

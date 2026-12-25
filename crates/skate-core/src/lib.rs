@@ -38,6 +38,8 @@ pub mod cheats;
 pub mod extras;
 pub mod offline_profile;
 pub mod text_entry;
+// Phase 5 pin 91e1d53e: the pause manager's rules.
+pub mod pause_man;
 pub mod text_viewer;
 pub mod spawn_skater;
 pub mod free_skate_options;
@@ -54,3 +56,9 @@ pub mod stamp;
 pub mod eastl_sort;
 pub mod cac;
 pub mod team;
+// Phase 5 C2: the career and challenge logic of upstream PR #68 (06f27a5c), copied as is.
+pub mod career;
+pub mod presentation;
+pub mod presentation_fade;
+pub mod challenges;
+pub mod music_player;

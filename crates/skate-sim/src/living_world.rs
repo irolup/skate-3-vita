@@ -7,6 +7,7 @@ pub(crate) mod vehicles;
 
 pub(crate) mod npc_avoid;
 pub(crate) mod npc_skaters;
+pub use npc_skaters::NpcRaceClock;
 
 pub(crate) mod ped_body;
 pub(crate) mod ped_graph;
@@ -252,6 +253,10 @@ pub(crate) mod dmo_stream {
 
 use skate_core::living_world::{CensusMap, Decision, Kind, LivingWorld, PopulationConfig, TickInputs};
 
+/// The pedestrians' share (per mille of their density) kept in follow the leader: half (NOT RETAIL, the owner's choice 24 Nov
+/// 2026; the dev-start `ftlpeds <n>` changes it for a test).
+pub static FTL_PEDS_SHARE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
+
 /// Per-kind switch and density (1.0 = retail).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KindSetting {
@@ -276,6 +281,12 @@ pub struct LivingWorldSettings {
     pub vehicles: KindSetting,
     /// Desired ambient NPC skaters offline (retail 3).
     pub ambient_skaters: u32,
+    /// A challenge runs: the ambient skaters, pedestrians and cars are off (NOT RETAIL: the owner's choice on 24 Nov 2026,
+    /// for memory and tick time; riders and race skaters are scripted and stay).
+    pub challenge_quiet: bool,
+    /// While quiet, the pedestrians' share of their density (0: none; follow the leader keeps a few, the owner's choice
+    /// 24 Nov 2026; cars and ambient skaters stay off).
+    pub challenge_peds: f32,
     /// NPC skater spawn fade in / leave fade (retail 1 s in, 1 s out, removed below 0.2).
     pub skater_fade: skate_core::living_world::leave_fade::LeaveFadeConfig,
     /// What an NPC skater does at the end of its line (retail: continue on an unused line whose
@@ -354,11 +365,20 @@ pub struct PedBrainSettings {
     pub speed_bump: skate_core::living_world::peds::anim::SpeedBump,
     /// The strafe poster's edges (`sub_82E2AFC0`, b686).
     pub strafe: skate_core::living_world::peds::anim::StrafeRules,
+    /// `livingworld_entity_headtracking` (`default`: on for every shipped ped type, b1019) and the
+    /// `livingworld_entity_animation_postadjust` `default` record's values.
+    pub head_tracking: bool,
+    pub head_look: skate_core::living_world::peds::head_look::HeadLookSettings,
+    /// Eye height above the root for the look's pitch, m. NOT RETAIL: retail measures from the animated head.
+    pub head_look_eye_height: f32,
+    /// With nothing to look at the head follows the path; this far off the facing (degrees) it looks ahead instead
+    /// (`0x820E5748`, 80, b1018).
+    pub head_look_path_limit: f32,
 }
 
 impl Default for PedBrainSettings {
     fn default() -> Self {
-        Self { enabled: true, mood: true, flee: Default::default(), run_from_honker: Default::default(), object_flee: Default::default(), vehicle_flee: Default::default(), values: Default::default(), plugins: Default::default(), scatter_hold: false, speed_bump: Default::default(), strafe: Default::default() }
+        Self { enabled: true, mood: true, flee: Default::default(), run_from_honker: Default::default(), object_flee: Default::default(), vehicle_flee: Default::default(), values: Default::default(), plugins: Default::default(), scatter_hold: false, speed_bump: Default::default(), strafe: Default::default(), head_tracking: true, head_look: Default::default(), head_look_eye_height: 1.6, head_look_path_limit: 80.0 }
     }
 }
 
@@ -370,6 +390,8 @@ impl Default for LivingWorldSettings {
             pedestrians: KindSetting::default(),
             vehicles: KindSetting::default(),
             ambient_skaters: skate_core::living_world::config::retail::SKATER_DESIRED,
+            challenge_quiet: false,
+            challenge_peds: 0.0,
             skater_fade: skate_core::living_world::leave_fade::LeaveFadeConfig::retail(),
             skater_line_chain: skate_core::living_world::replay::ChainConfig::retail(),
             npc_tricks: Default::default(),
@@ -414,13 +436,14 @@ impl LivingWorldSettings {
     /// Write the settings into the core config (code defaults and data ranges stay).
     pub fn apply(&self, config: &mut PopulationConfig) {
         config.draw_distance = self.draw_distance().multiplier();
-        let on = self.enabled && !self.user_npcs_off;
+        let on = self.enabled && !self.user_npcs_off && !self.challenge_quiet;
+        let quiet_peds = self.enabled && !self.user_npcs_off && self.challenge_quiet && self.challenge_peds > 0.0;
         config.skaters.enabled = on && self.skaters.enabled;
         config.skaters.desired = (self.ambient_skaters as f32 * self.skaters.density.max(0.0)).round() as u32;
         config.skaters.leave_fade = self.skater_fade;
         config.skaters.line_chain = self.skater_line_chain;
-        config.pedestrians.enabled = on && self.pedestrians.enabled;
-        config.pedestrians.density = self.pedestrians.density;
+        config.pedestrians.enabled = (on || quiet_peds) && self.pedestrians.enabled;
+        config.pedestrians.density = if self.challenge_quiet { self.pedestrians.density * self.challenge_peds } else { self.pedestrians.density };
         if let Some(pool) = self.ped_pool {
             config.pedestrians.pool = Some(pool);
         }
@@ -449,6 +472,12 @@ pub(crate) struct PopulationState {
     pub spawned: u64,
     pub despawned: u64,
     last_report: u64,
+    /// skate_vita (Phase 5 C4, upstream `PopulationState::pending`): scripted spawns and despawns (AI.SpawnAI /
+    /// UnspawnAI), applied with the next step's decisions, before them.
+    pending: Vec<Decision>,
+    /// skate_vita (Phase 5 C9, upstream `PopulationState::scripted_lines`): the lines a challenge's AI skaters may take
+    /// (their challenge's set, sorted), given to each scripted skater as its line filter when it spawns.
+    pub(crate) scripted_lines: Option<std::sync::Arc<Vec<[u8; 16]>>>,
 }
 
 impl PopulationState {
@@ -467,6 +496,8 @@ impl PopulationState {
             spawned: 0,
             despawned: 0,
             last_report: 0,
+            pending: Vec::new(),
+            scripted_lines: None,
         }
     }
 }
@@ -514,7 +545,7 @@ fn load_data(asset_root: &std::path::Path, district: &str) -> LoadedData {
     let mut npc = npc_skaters::NpcData::default();
     let skaters = (|| {
         let profiles = read("skater_profiles.json")?;
-        let characters = skate_data::living_world::skater_characters(&profiles, &[]).ok()?;
+        let characters = skate_data::living_world::skater_characters(&profiles).ok()?;
         npc.voices = npc_voices(&profiles);
         npc.records = npc_records(&profiles);
         npc.tricks = std::sync::Arc::new(skate_data::living_world::skater_trick_profiles(&profiles).unwrap_or_default());
@@ -523,7 +554,7 @@ fn load_data(asset_root: &std::path::Path, district: &str) -> LoadedData {
         let (paths, _) = skate_data::aipath::district_paths(&tiles).ok()?;
         let lines = skate_data::living_world::skater_lines(paths.iter().map(|p| &p.path));
         npc.lines = std::sync::Arc::new(paths.iter().filter(|p| p.path.id.is_ambient()).map(|p| (p.path.id.0, skate_data::living_world::replay_line(&p.path))).collect());
-        Some(skate_core::living_world::skaters::SkaterData { lines, characters })
+        Some(skate_core::living_world::skaters::SkaterData { lines, characters, ..Default::default() })
     })();
     status.insert(
         0,
@@ -719,6 +750,158 @@ impl LivingWorldState {
         })
     }
 
+    /// skate_vita (Phase 5 C4, upstream `PopulationState::spawn_scripted`): a challenge AI skater (AI.SpawnAI) on
+    /// `line`, placed at `position`; ambient skaters stop spawning while one rides. Applied with the next step.
+    pub(crate) fn spawn_scripted(&mut self, line: [u8; 16], character: &str, slot: u8, position: [f32; 3], heading: f32) -> Option<skate_core::living_world::LivingWorldId> {
+        let d = self.population.world.spawn_scripted(line, character, None, slot, position, heading);
+        let id = match &d {
+            Decision::Spawn(s) => Some(s.id),
+            Decision::Despawn(_) => None,
+        };
+        self.population.pending.push(d);
+        id
+    }
+
+    /// The living world's tick (the race clock's time base).
+    pub(crate) fn world_tick(&self) -> u64 {
+        self.population.world.tick()
+    }
+
+    /// Stands the race's racers on their start slots (upstream `RaceAi::place`): each takes the line the retail chooser
+    /// picks near its slot among the heat's lines, no two the same; returns racer id to world id (None: no line near).
+    pub(crate) fn place_racers(&mut self, racers: &[(u32, String, [[f32; 4]; 4])], valid: Option<&[[u8; 16]]>) -> Vec<(u32, Option<skate_core::living_world::LivingWorldId>)> {
+        use skate_core::living_world::replay::{choose_line_from, BranchContext, ChainConfig};
+        let lines = self.population.npc.lines.clone();
+        let chain = ChainConfig { fallback: true, ..ChainConfig::retail() };
+        let (mut placed, mut in_use): (Vec<([u8; 16], u32)>, Vec<[u8; 16]>) = (Vec::new(), Vec::new());
+        let mut out = Vec::new();
+        for (id, character, slot) in racers {
+            let point = [slot[3][0], slot[3][1], slot[3][2]];
+            let ctx = BranchContext { position: point, forward: [slot[2][0], slot[2][1], slot[2][2]], speed: 0.0, players: &[], others: &placed,
+                in_use: &in_use, preferred_skill: -1, online: false, chain, tricks: Default::default(), body: None, valid_lines: valid };
+            let Some((line, _)) = choose_line_from(&*lines, point, &ctx) else {
+                out.push((*id, None));
+                continue;
+            };
+            placed.push((line, 0));
+            in_use.push(line);
+            let npc = self.spawn_scripted(line, character, *id as u8, point, slot[2][0].atan2(slot[2][2]));
+            out.push((*id, npc));
+        }
+        out
+    }
+
+    /// Moves scripted skaters that already stand in the world to new slots (a contest's next round): each takes the line
+    /// the retail chooser picks near its slot, its cursor, clock and path filter start over, and everything it built
+    /// (clip caches, buffers) stays, where despawning and spawning five skaters a round rebuilt it all at the moment the heap is
+    /// fullest (the 23 Nov contest ran out of memory at the third round's placement). A skater that is not in the world is
+    /// skipped (None).
+    pub(crate) fn reposition_racers(&mut self, racers: &[(u32, skate_core::living_world::LivingWorldId, [[f32; 4]; 4])], valid: Option<&[[u8; 16]]>)
+        -> Vec<(u32, Option<skate_core::living_world::LivingWorldId>)> {
+        use skate_core::living_world::replay::{choose_line_from, BranchContext, ChainConfig, LineCursor};
+        let lines = self.population.npc.lines.clone();
+        let chain = ChainConfig { fallback: true, ..ChainConfig::retail() };
+        let (mut placed, mut in_use): (Vec<([u8; 16], u32)>, Vec<[u8; 16]>) = (Vec::new(), Vec::new());
+        let tick = self.population.world.tick();
+        let filter = self.population.scripted_lines.clone();
+        let mut out = Vec::new();
+        for (id, npc, slot) in racers {
+            let point = [slot[3][0], slot[3][1], slot[3][2]];
+            let ctx = BranchContext { position: point, forward: [slot[2][0], slot[2][1], slot[2][2]], speed: 0.0, players: &[], others: &placed,
+                in_use: &in_use, preferred_skill: -1, online: false, chain, tricks: Default::default(), body: None, valid_lines: valid };
+            let Some(entity) = self.npcs.index.get_mut(npc) else {
+                out.push((*id, None));
+                continue;
+            };
+            let Some((line, _)) = choose_line_from(&*lines, point, &ctx) else {
+                out.push((*id, None));
+                continue;
+            };
+            placed.push((line, 0));
+            in_use.push(line);
+            let cursor = LineCursor::spawn(&*lines, line, 0);
+            entity.replay.last = cursor.sample(&*lines, 0.0);
+            entity.replay.cursor = cursor;
+            entity.replay.previous = None;
+            entity.replay.branches.clear();
+            entity.replay.tricks.clear();
+            entity.replay.avoid = Default::default();
+            entity.replay.follow_target = None;
+            entity.replay.body_gate = None;
+            entity.npc.spawn_tick = tick;
+            entity.npc.start_line = line;
+            entity.fade.alpha = 1.0;
+            entity.race = Some(npc_skaters::NpcRaceClock::default());
+            entity.filter = filter.clone();
+            entity.ridden.clear();
+            entity.pose = None;
+            entity.previous_pose = None;
+            entity.pose_stale = false;
+            out.push((*id, Some(*npc)));
+        }
+        out
+    }
+
+    /// The lines the scripted skaters spawned from now on may take (a challenge's set; None: no filter).
+    pub(crate) fn set_scripted_lines(&mut self, lines: Option<Vec<[u8; 16]>>) {
+        self.population.scripted_lines = lines.map(|mut l| {
+            l.sort_unstable();
+            std::sync::Arc::new(l)
+        });
+    }
+
+    /// The lines scripted skaters may take now (a copy).
+    pub(crate) fn scripted_lines_now(&self) -> Option<Vec<[u8; 16]>> {
+        self.population.scripted_lines.as_ref().map(|l| l.to_vec())
+    }
+
+    /// A scripted skater's race clock (pin, rubber band), for the race AI; None for any other skater.
+    pub(crate) fn race_clock(&mut self, id: skate_core::living_world::LivingWorldId) -> Option<&mut npc_skaters::NpcRaceClock> {
+        self.npcs.index.get_mut(&id)?.race.as_mut()
+    }
+
+    /// A scripted skater's deck position (the replay sample), for the race tracker.
+    /// The tricks the NPC skaters started in the last step (the trick catalog id).
+    pub(crate) fn npc_tricks(&self) -> Vec<(skate_core::living_world::LivingWorldId, usize)> {
+        self.npcs.events.iter().filter_map(|e| match e {
+            npc_skaters::NpcSkaterEvent::Trick { id, record } => usize::try_from(record.chosen).ok().map(|t| (*id, t)),
+            _ => None,
+        }).collect()
+    }
+
+    pub(crate) fn racer_position(&self, id: skate_core::living_world::LivingWorldId) -> Option<[f32; 3]> {
+        self.npcs.index.get(&id)?.replay.last.as_ref().map(|s| s.position)
+    }
+
+    /// AI.UnspawnAI.
+    pub(crate) fn despawn_scripted(&mut self, id: skate_core::living_world::LivingWorldId) {
+        if let Some(d) = self.population.world.despawn_scripted(id) {
+            self.population.pending.push(d);
+        }
+    }
+
+    /// A challenge's AI line set (`career/paths/<set>.bin`, setup's `challenge_paths/<set>.bin`) added to the lines the
+    /// NPC skaters ride (`keep`), or dropped again (upstream `challenge_lines` + `merge_npc_lines`). Returns its line ids.
+    pub(crate) fn merge_challenge_lines(&mut self, pack: &[u8], keep: bool) -> Result<Vec<[u8; 16]>, String> {
+        let tiles = skate_data::aipath::parse_pack(pack).map_err(|e| e.to_string())?;
+        let (paths, _) = skate_data::aipath::district_paths(&tiles).map_err(|e| e.to_string())?;
+        let add: std::collections::BTreeMap<[u8; 16], skate_core::living_world::replay::ReplayLine> =
+            paths.iter().map(|p| (p.path.id.0, skate_data::living_world::replay_line(&p.path))).collect();
+        let mut lines = (*self.population.npc.lines).clone();
+        if keep {
+            lines.extend(add.iter().map(|(k, v)| (*k, v.clone())));
+        } else {
+            lines.retain(|k, _| !add.contains_key(k));
+        }
+        self.population.npc.lines = std::sync::Arc::new(lines);
+        Ok(add.into_keys().collect())
+    }
+
+    /// A challenge line's start point (its first node), for choosing the line nearest a start slot.
+    pub(crate) fn line_start(&self, line: &[u8; 16]) -> Option<[f32; 3]> {
+        self.population.npc.lines.get(line).and_then(|l| l.nodes.first()).map(|n| n.position)
+    }
+
     pub(crate) fn after_physics(&mut self, physics: &mut crate::physics::GamePhysics, skater: &mut crate::physics::SkaterRuntime, seconds: f64, camera: Option<glam::Vec3>) {
         let observers: Vec<_> = local_observer(physics, skater).into_iter().collect();
         // A slow step names its part (always on, with `SLOW_TICK`): ms since the last lap.
@@ -837,11 +1020,14 @@ impl LivingWorldState {
             zombie: self.settings.zombie,
             free_play: self.settings.free_play,
             player_slots: 1,
-            scripted_skaters: 0,
+            scripted_skaters: state.world.scripted_count(),
             ambient_skater_override: None,
             world_ready: true,
+            // Phase 5 pin 91e1d53e: a mod's traffic roads (none on the Vita).
+            mod_traffic: &[],
         };
-        let decisions = state.world.advance(seconds, &inputs);
+        let mut decisions = std::mem::take(&mut state.pending);
+        decisions.extend(state.world.advance(seconds, &inputs));
         for d in &decisions {
             match d {
                 Decision::Spawn(_) => state.spawned += 1,
@@ -947,6 +1133,8 @@ mod ped_tests {
         let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").unwrap());
         let map = skate_data::skate_map::SkateMap::load(std::path::Path::new(&std::env::var_os("SKATE3_MAP").unwrap())).unwrap();
         let mut session = crate::live::Session::load_map(&root, "easy", Some(map)).unwrap();
+        // The game's camera (High, `lab.rs`): an on-foot walk is camera-relative, and the session starts on Low (06f27a5c).
+        session.set_camera_type(1);
         let started = std::time::Instant::now();
         assert!(session.start_living_world(super::LivingWorldSettings::default()));
         eprintln!("living world loaded in {:.0} ms: {}", started.elapsed().as_secs_f32() * 1000.0, session.living.as_ref().unwrap().peds.data.status);
@@ -1010,6 +1198,8 @@ mod npc_tests {
         let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").unwrap());
         let map = skate_data::skate_map::SkateMap::load(std::path::Path::new(&std::env::var_os("SKATE3_MAP").unwrap())).unwrap();
         let mut session = crate::live::Session::load_map(&root, "easy", Some(map)).unwrap();
+        // The game's camera (High, `lab.rs`): an on-foot walk is camera-relative, and the session starts on Low (06f27a5c).
+        session.set_camera_type(1);
         let started = std::time::Instant::now();
         assert!(session.start_living_world(super::LivingWorldSettings::default()));
         let living = session.living.as_ref().unwrap();
@@ -1063,6 +1253,8 @@ mod traffic_tests {
         let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").unwrap());
         let map = skate_data::skate_map::SkateMap::load(std::path::Path::new(&std::env::var_os("SKATE3_MAP").unwrap())).unwrap();
         let mut session = crate::live::Session::load_map(&root, "easy", Some(map)).unwrap();
+        // The game's camera (High, `lab.rs`): an on-foot walk is camera-relative, and the session starts on Low (06f27a5c).
+        session.set_camera_type(1);
         let settings = super::LivingWorldSettings { debug: true, ..Default::default() };
         let started = std::time::Instant::now();
         assert!(session.start_living_world(settings), "DownTown has living-world data");
@@ -1127,6 +1319,8 @@ mod perf_bench {
         let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").unwrap());
         let map = skate_data::skate_map::SkateMap::load(std::path::Path::new(&std::env::var_os("SKATE3_MAP").unwrap())).unwrap();
         let mut session = crate::live::Session::load_map(&root, "easy", Some(map)).unwrap();
+        // The game's camera (High, `lab.rs`): an on-foot walk is camera-relative, and the session starts on Low (06f27a5c).
+        session.set_camera_type(1);
         let mut settings = super::LivingWorldSettings::default();
         settings.pedestrians = super::KindSetting { enabled: true, density: 0.25 };
         assert!(session.start_living_world(settings));
@@ -1182,6 +1376,103 @@ mod perf_bench {
     /// switches): 1440 ticks on foot walking about, then 1560 on the board pushing and carving. Prints the stage
     /// profile (`--features stage-profile`) and one hash of every tick's skater dump and every drawn pose (skater,
     /// cars, NPC skaters, peds, hand props, props): an exact optimization leaves the hash unchanged.
+    /// Phase 5 C4 (P3): what a race's AI racers cost. The DownTown session of `downtown_perf_bench`, the player placed at
+    /// the race's start; after 300 ticks `RACERS` (default 5) scripted skaters spawn on the race's own lines at its start
+    /// slots (ambient skaters stop spawning while they ride, as upstream). `RACE_BASELINE=1` runs the same script without
+    /// racers. Env: SKATE3_ASSET_ROOT / SKATE3_MAP (the DownTown install), RACE_INSTALL (the pin's assets: its
+    /// challenges.json and living_world/challenge_paths), RACE (default race_dwtn_02), BENCH_TICKS (default 3000).
+    #[test]
+    #[ignore = "bench; requires assets"]
+    fn downtown_race_bench() {
+        crate::live::enable_game_switches();
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").unwrap());
+        let race_root = std::path::PathBuf::from(std::env::var_os("RACE_INSTALL").expect("RACE_INSTALL"));
+        let race = std::env::var("RACE").unwrap_or_else(|_| "race_dwtn_02".into());
+        let racers: usize = std::env::var("RACERS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let baseline = std::env::var_os("RACE_BASELINE").is_some();
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(race_root.join("private/challenges.json")).unwrap()).unwrap();
+        let row = doc["races"].as_array().unwrap().iter().find(|r| r["id"] == race.as_str()).expect("the race");
+        let skate_data::career_rows::Row::Race(r) = skate_data::career_rows::build("races", row).unwrap().row else { panic!("not a race") };
+        let heat = &r.heats[0];
+        let lines_pack = std::fs::read(race_root.join(format!("private/living_world/challenge_paths/ch_{race}.bin"))).unwrap();
+        let map = skate_data::skate_map::SkateMap::load(std::path::Path::new(&std::env::var_os("SKATE3_MAP").unwrap())).unwrap();
+        let mut session = crate::live::Session::load_map(&root, "easy", Some(map)).unwrap();
+        session.set_camera_type(1);
+        session.set_solver_iterations(25);
+        let mut settings = super::LivingWorldSettings::default();
+        settings.vehicles = super::KindSetting { enabled: true, density: 0.2 };
+        settings.pedestrians = super::KindSetting { enabled: true, density: 0.25 };
+        settings.skaters.enabled = true;
+        assert!(session.start_living_world(settings));
+        let characters = session.skater_characters();
+        let ticks: u32 = std::env::var("BENCH_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+        let mut npcs = Vec::new();
+        let (mut step_time, mut worst, mut max_npcs, mut spawned) = (std::time::Duration::ZERO, 0.0f64, 0usize, 0usize);
+        let (mut timeline, mut drawn_sum) = (Vec::new(), 0usize);
+        let stick = |deg: f32| {
+            let a = deg.to_radians();
+            [(a.cos() * 32767.0) as i16, (a.sin() * 32767.0) as i16]
+        };
+        for t in 0..ticks {
+            if t == 1 {
+                session.teleport_ex(heat.start.matrix, true).unwrap();
+            }
+            if t == 300 {
+                let _ = skate_core::profile::take();
+                step_time = std::time::Duration::ZERO;
+                worst = 0.0;
+                if !baseline {
+                    let lines = session.merge_challenge_lines(&lines_pack, true).unwrap();
+                    let slots: Vec<[[f32; 4]; 4]> = if heat.slots.is_empty() { vec![heat.start.matrix] } else { heat.slots.clone() };
+                    for i in 0..racers {
+                        let slot = slots[(i + 1) % slots.len()];
+                        let point = [slot[3][0], slot[3][1], slot[3][2]];
+                        let d = |l: &[u8; 16]| session.npc_line_start(l).map_or(f32::MAX, |p| (0..3).map(|k| (p[k] - point[k]).powi(2)).sum());
+                        let Some(line) = lines.iter().min_by(|a, b| d(a).total_cmp(&d(b))).copied() else { continue };
+                        let character = r.competitors.get(i).map(|c| c.character.clone()).filter(|c| characters.contains(c)).unwrap_or_else(|| characters[i % characters.len()].clone());
+                        if session.spawn_scripted_skater(line, &character, (i + 1) as u8, point, slot[2][0].atan2(slot[2][2])).is_some() {
+                            spawned += 1;
+                        }
+                    }
+                }
+            }
+            let mut pad = skate_core::input::xbox::XboxState::default();
+            if t >= 120 {
+                if (t - 120) % 40 < 18 {
+                    pad.buttons = 0x1000;
+                }
+                pad.left = stick(90.0 + 20.0 * (((t - 120) / 200) as f32).sin());
+            }
+            let started = std::time::Instant::now();
+            let report = session.step(pad);
+            let dt = started.elapsed();
+            assert!(report.error.is_none(), "{:?}", report.error);
+            if t >= 300 {
+                step_time += dt;
+                worst = worst.max(dt.as_secs_f64() * 1000.0);
+                session.npc_poses(&mut npcs);
+                max_npcs = max_npcs.max(npcs.len());
+                drawn_sum += npcs.len();
+                if t % 150 == 0 {
+                    timeline.push(npcs.len());
+                }
+            }
+        }
+        eprintln!("RACE_BENCH NPC skaters drawn every 150 ticks from tick 300: {timeline:?}; average {:.2}", drawn_sum as f64 / (ticks - 300) as f64);
+        let n = (ticks - 300) as f64;
+        eprintln!(
+            "RACE_BENCH {race} {}: {spawned} racers spawned, NPC skaters drawn at most {max_npcs}; {:.3} ms a tick (worst {worst:.2} ms) over {} ticks",
+            if baseline { "baseline" } else { "with racers" },
+            step_time.as_secs_f64() * 1000.0 / n,
+            n
+        );
+        for (name, ms, calls) in skate_core::profile::take() {
+            if ["z_tick", "z_living_world", "z_npc", "z_npc_pose", "z_npc_advance", "z_npc_avoid", "z_npc_layers", "z_population", "z_peds", "z_challenges"].contains(&name) {
+                eprintln!("  {name}: {:.4} ms/tick ({calls})", ms as f64 / 1e6 / n);
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires an installed DownTown (SKATE3_ASSET_ROOT, SKATE3_MAP=<maps/DownTown.skate>)"]
     fn downtown_perf_bench() {
@@ -1193,6 +1484,8 @@ mod perf_bench {
         let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").unwrap());
         let map = skate_data::skate_map::SkateMap::load(std::path::Path::new(&std::env::var_os("SKATE3_MAP").unwrap())).unwrap();
         let mut session = crate::live::Session::load_map(&root, "easy", Some(map)).unwrap();
+        // The game's camera (High, `lab.rs`): an on-foot walk is camera-relative, and the session starts on Low (06f27a5c).
+        session.set_camera_type(1);
         session.set_solver_iterations(25);
         let mut settings = super::LivingWorldSettings::default();
         settings.vehicles = super::KindSetting { enabled: true, density: 0.2 };

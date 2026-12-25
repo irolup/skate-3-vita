@@ -7,6 +7,7 @@ use skate_core::{
 
 pub(super) struct CameraCollision<'a> {
     world: &'a BoardWorld,
+    placed: Option<super::world_query::PlacedGround<'a>>,
     results: [FatLineResult; 6],
     pub error: Option<String>,
 }
@@ -19,16 +20,17 @@ impl DropCollisionProvider for CameraCollision<'_> {
     ) -> Result<[FatLineResult; 10], String> {
         let mut output = [no_hit(); 10];
         for (result, line) in output.iter_mut().zip(lines) {
-            *result = super::world_query::line(self.world, line.start, line.end, line.radius)?;
+            *result = super::world_query::line_with(self.world, self.placed, line.start, line.end, line.radius)?;
         }
         Ok(output)
     }
 }
 
 impl<'a> CameraCollision<'a> {
-    pub fn new(world: &'a BoardWorld) -> Self {
+    pub fn new(world: &'a BoardWorld, placed: Option<super::world_query::PlacedGround<'a>>) -> Self {
         Self {
             world,
+            placed,
             results: [no_hit(); 6],
             error: None,
         }
@@ -41,7 +43,7 @@ impl PositionerCollisionProvider for CameraCollision<'_> {
         // clone's BoardWorld contains world triangles only, never actor bodies.
         self.results = [no_hit(); 6];
         for (result, line) in self.results.iter_mut().zip(lines) {
-            match super::world_query::line(self.world, line.start, line.end, line.radius) {
+            match super::world_query::line_with(self.world, self.placed, line.start, line.end, line.radius) {
                 Ok(hit) => *result = hit,
                 Err(error) => {
                     self.error = Some(error.into());

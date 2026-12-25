@@ -33,10 +33,11 @@ def main():
     from tools.extract_default_skater import import_rx2_parser, decode_texture  # noqa: E402
 
     assets = args.assets.resolve()
-    sets = sorted((assets / 'private/customisation/sets').glob('*/catalog.json'))
-    if not sets:
+    # The current set: cas_dlc.py keeps the disc's own set beside the one it makes.
+    current = assets / 'private/customisation/current.json'
+    if not current.is_file():
         sys.exit('no customisation set: run the reference customiser setup first')
-    folder = sets[-1].parent
+    folder = assets / 'private/customisation/sets' / json.loads(current.read_text())['set']
     catalog = json.loads((folder / 'catalog.json').read_text())
     archive = BigArchive(args.game.resolve() / 'data/big/createacharacter.big'
                          if (args.game / 'data/big/createacharacter.big').exists()
@@ -77,6 +78,7 @@ def main():
             'texture': decode(tex[channel]),
             'bounds': [float(x) for x in flags['cas.StampBorderConstraint'].split(',')],
         }
+    (folder / 'extra-tattoos.json').write_text(json.dumps(extra, indent=1))
     (folder / 'extra-logos.json').write_text(json.dumps(logos, indent=1))
     print(f'{len(extra)} more tattoos and {len(logos)} logos decoded into {folder}')
 

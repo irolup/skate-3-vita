@@ -72,7 +72,8 @@
 use super::{LivingWorldSettings, PopulationState};
 use crate::transform::Transform;
 use glam::{Mat4, Quat, Vec3};
-use skate_core::living_world::replay::{BranchContext, BranchRecord, CursorEvent, Decider, LineCursor, PhaseEntry, ReplayLine, ReplayPhase, ReplaySample, TrickRecord};
+use skate_core::living_world::ai_push::{recorded_push, PushSettings};
+use skate_core::living_world::replay::{BranchContext, BranchRecord, CursorEvent, Decider, LineCursor, LineSource, PhaseEntry, ReplayLine, ReplayPhase, ReplaySample, TrickRecord};
 use skate_core::living_world::npc_tricks::{TrickContext, TrickProfile};
 use skate_core::living_world::leave_fade::LeaveFade;
 use skate_core::living_world::stance::{StanceEvents, StanceFlags};
@@ -84,21 +85,15 @@ use std::sync::Arc;
 /// `native_animation_style`, verbatim): TU3 GetCACSettings 82590BE0..82590DBC; other Marquees use
 /// Aggressive.
 pub(crate) fn native_animation_style(key: &str) -> &'static str {
-    match key {
-        "danny_way" => "DannyWay",
-        "mike_carroll" => "MikeCarroll",
-        "pj_ladd" => "PJLadd",
-        "jason_dill" => "JasonDill",
-        "jerry_hsu" => "JerryHsu",
-        "rob_dyrdek" => "RobDyrdek",
-        _ => "Aggressive",
-    }
+    crate::skater_animation::PRO_STYLES.iter().find(|(k, _)| *k == key).map_or("Aggressive", |(_, style)| style)
 }
 
 /// Recording frames per world tick: the lines are recorded at 60 Hz ([data], `RECORDING_HZ`) and
 /// the retail world tick that runs the skater manager is the 60 Hz fixed step
 /// (`skate_core::living_world::clock::RETAIL_TICK_HZ`) [code], so one frame per tick.
 pub(crate) const FRAMES_PER_TICK: u64 = 1;
+/// Phase 5 C9: the farthest start of another line a racer jumps to from a dead end.
+const RACER_JUMP_MAX: f32 = 150.0;
 
 /// Lines and per-character data of the loaded district, shared with the population.
 #[derive(Clone, Default)]
@@ -169,6 +164,18 @@ pub(crate) fn stance_table() -> &'static [skate_core::living_world::stance::Stan
 pub(crate) fn npc_stance(records: &BTreeMap<String, String>, overrides: &BTreeMap<String, skate_core::living_world::stance::NaturalStance>, character: &str) -> skate_core::living_world::stance::NaturalStance {
     let record = records.get(character).map_or(character, String::as_str);
     skate_core::living_world::stance::resolve(stance_table(), overrides, record)
+}
+
+/// A challenge AI racer's clock (Phase 5 C9, upstream `NpcRaceClock`, `race_ai_host`): frames it was held (PinAI) and
+/// frames the rubber band added or took away; the cursor's target frame is the spawn clock minus `held` plus `extra`.
+/// `moving` = released (UnpinAI); `scale` = the speed shape's multiplier for the band (0 = not set yet; the physics
+/// tier, which the Vita does not have, applies it to its push speed).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NpcRaceClock {
+    pub held: u64,
+    pub extra: i64,
+    pub moving: bool,
+    pub scale: f32,
 }
 
 /// One replay-tier NPC skater.
@@ -242,6 +249,66 @@ pub(crate) enum NpcSkaterEvent {
 }
 
 
+const OFF_BOARD_STAND: &str = "BR_STAND_0_CYC";
+/// skate_vita: the player's own walk and run cycles (already resident), for an NPC moving on foot.
+const OFF_BOARD_WALK: &str = "BR_WALK_FWD_CYC";
+const OFF_BOARD_RUN: &str = "BR_RUN_FWD_CYC";
+
+/// skate_vita: an off-board NPC's gait by its speed (upstream and ours showed the standing clip while it moved). NOT
+/// RETAIL: retail runs the off-board graph; the speed bands are ours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NpcGait {
+    clip: &'static str,
+    time: f32,
+    /// The clip left and its time, crossfading out for [`RETAIL_BLEND_SECONDS`].
+    from: &'static str,
+    from_time: f32,
+    changed: f32,
+}
+
+impl NpcGait {
+    fn wanted(speed: f32) -> &'static str {
+        match speed {
+            s if s < 0.3 => OFF_BOARD_STAND,
+            s if s < 2.5 => OFF_BOARD_WALK,
+            _ => OFF_BOARD_RUN,
+        }
+    }
+
+    /// One 60 Hz step: puts the gait's clip in the layers that stand. `has` = the clip is in the bank.
+    fn step(gait: &mut Option<Self>, layers: &mut Vec<PuppetLayer>, speed: f32, has: impl Fn(&str) -> bool) {
+        if !layers.iter().any(|l| l.clip == OFF_BOARD_STAND) {
+            *gait = None;
+            return;
+        }
+        let wanted = Some(Self::wanted(speed)).filter(|c| has(c)).unwrap_or(OFF_BOARD_STAND);
+        let g = gait.get_or_insert(Self { clip: wanted, time: 0.0, from: wanted, from_time: 0.0, changed: RETAIL_BLEND_SECONDS });
+        if g.clip != wanted {
+            *g = Self { clip: wanted, time: 0.0, from: g.clip, from_time: g.time, changed: 0.0 };
+        }
+        let dt = 1.0 / 60.0;
+        g.time += dt;
+        g.from_time += dt;
+        g.changed += dt;
+        let mut i = 0;
+        while i < layers.len() {
+            if layers[i].clip == OFF_BOARD_STAND {
+                if g.changed < RETAIL_BLEND_SECONDS {
+                    let weight = skate_core::animation::playback_transition::transition_weight(g.changed, RETAIL_BLEND_SECONDS);
+                    let from = PuppetLayer { clip: g.from.to_owned(), time: g.from_time, ..layers[i].clone() };
+                    layers[i] = PuppetLayer { clip: g.clip.to_owned(), time: g.time, weight, ..layers[i].clone() };
+                    layers.insert(i, from);
+                    i += 1;
+                } else {
+                    layers[i].clip = g.clip.to_owned();
+                    layers[i].time = g.time;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 /// The stock clip a replay NPC shows per phase ([data]: names checked against the decoded stock
 /// clip list, `crate::living_world` data-gated test). Riding uses the pro's style like the
 /// customiser (`native_animation_style`).
@@ -256,7 +323,7 @@ pub(crate) fn puppet_clip(phase: ReplayPhase, style: &str) -> &'static str {
         ReplayPhase::Air => "IA_IDLE_N_N_0_CYC",
         ReplayPhase::AirTrick => "IA_IDLE_LO_N_0_CYC",
         ReplayPhase::GroundTrick => "G_5050_FS_LOW_0_CYC",
-        ReplayPhase::OffBoard => "BR_STAND_0_CYC",
+        ReplayPhase::OffBoard => OFF_BOARD_STAND,
     }
 }
 
@@ -1484,6 +1551,106 @@ pub(crate) fn npc_readout(npcs: &[(LivingWorldId, String, Option<ReplaySample>)]
 
 // ---- skate_vita: upstream's systems over plain data ----
 
+/// skate_vita, NOT RETAIL: the push stroke a puppet plays while its recorded line gains speed
+/// ([`skate_core::living_world::ai_push::recorded_push`]), with retail's sequence (Push.xml): the Into clip, then CYC1
+/// (the foot on the ground, `PushContact`) and CYC2 (the foot coming round, `PushCycle`) while still wanted, then the Out
+/// clip. The clips are leaves of retail's `B_PUSH_*` (forward) and `B_MONGO_PUSH_*` (fakie) trees, the high strength
+/// ones (`HSTR`; the `LSTR` leaves are taps that reach 1 m/s from standing and look like it), by the speed the stroke
+/// starts at (`HSTR_VEL_B`: `LSP` 0, `HSP` 8.5 m/s).
+const PUSH_CLIPS: [[[&str; 4]; 2]; 2] = [
+    [
+        ["R_PUSHLSP_HSTR_N_0_INTO", "R_PUSHLSP_HSTR_N_0_CYC1", "R_PUSHLSP_HSTR_N_0_CYC2", "R_PUSH_L_N_OUT_MIDFRONT"],
+        ["R_PUSHHSP_HSTR_N_0_INTO", "R_PUSHHSP_HSTR_N_0_CYC1", "R_PUSHHSP_HSTR_N_0_CYC2", "R_PUSH_H_N_OUT_MIDFRONT"],
+    ],
+    [
+        ["R_PUSHLSP_HSTR_MONGO_0_INTO", "R_PUSHLSP_HSTR_MONGO_0_CYC1", "R_PUSHLSP_HSTR_MONGO_0_CYC2", "R_PUSH_L_M_N_OUT_MIDFRONT"],
+        ["R_PUSHHSP_HSTR_MONGO_0_INTO", "R_PUSHHSP_HSTR_MONGO_0_CYC1", "R_PUSHHSP_HSTR_MONGO_0_CYC2", "R_PUSH_H_M_N_OUT_MIDFRONT"],
+    ],
+];
+/// The speed between the two, m/s.
+const PUSH_FAST_SPEED: f32 = 4.25;
+/// Frames of the blends: into the stroke (retail's 0.3 s), into the Out clip and back to riding (0.2 s).
+const PUSH_BLEND_IN: u64 = 18;
+const PUSH_BLEND_OUT: u64 = 12;
+
+/// One puppet's push stroke, in cursor frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NpcPush {
+    mongo: bool,
+    fast: bool,
+    start: u64,
+    /// The end of the current CYC2, where another push or the Out is decided (0 until the clips are known).
+    next: u64,
+    /// The frame the Out clip began, once the push is no longer wanted.
+    out: Option<u64>,
+    /// The frame the skater left the riding phases: the stroke fades from there.
+    left: Option<u64>,
+}
+
+impl NpcPush {
+    /// This step's layers (the second only while blending into the Out), from the clips' lengths in frames. `wanted` is
+    /// asked only where a stroke can start or end.
+    fn step(state: &mut Option<Self>, now: u64, riding: bool, fakie: bool, speed: f32, lengths: impl Fn(&str) -> Option<u64>, wanted: impl Fn() -> bool) -> [Option<PuppetLayer>; 2] {
+        if state.is_none() && riding && wanted() {
+            *state = Some(Self { mongo: fakie, fast: speed > PUSH_FAST_SPEED, start: now, next: 0, out: None, left: None });
+        }
+        let Some(mut push) = *state else { return [None, None] };
+        let clips = &PUSH_CLIPS[usize::from(push.mongo)][usize::from(push.fast)];
+        let (Some(into), Some(contact), Some(round), Some(out)) = (lengths(clips[0]), lengths(clips[1]), lengths(clips[2]), lengths(clips[3])) else {
+            *state = None;
+            return [None, None];
+        };
+        let cycle = (contact + round).max(1);
+        if push.next == 0 {
+            push.next = push.start + into + cycle;
+        }
+        if !riding {
+            push.left.get_or_insert(now);
+        }
+        // The cursor can stand on a frame (the avoider) or take several at once (a racer).
+        while push.out.is_none() && push.left.is_none() && now >= push.next {
+            if wanted() {
+                push.next += cycle;
+            } else {
+                push.out = Some(push.next);
+            }
+        }
+        // The stroke's clip and time at a frame before the Out.
+        let at = |frame: u64| {
+            let t = frame.saturating_sub(push.start);
+            if t < into {
+                return (clips[0], t);
+            }
+            let phase = (t - into) % cycle;
+            if phase < contact { (clips[1], phase) } else { (clips[2], phase - contact) }
+        };
+        let layer = |clip: &str, time: u64, weight: f32| (weight > 0.0).then(|| PuppetLayer { clip: clip.to_owned(), time: time as f32 / 60.0, weight, since: push.start, tree: None });
+        let mut fade = (now.saturating_sub(push.start) as f32 / PUSH_BLEND_IN as f32).min(1.0);
+        if let Some(began) = push.out {
+            fade = fade.min(out.saturating_sub(now.saturating_sub(began)) as f32 / PUSH_BLEND_OUT as f32);
+        }
+        if let Some(began) = push.left {
+            fade *= (1.0 - now.saturating_sub(began) as f32 / PUSH_BLEND_OUT as f32).max(0.0);
+        }
+        let ended = push.out.is_some_and(|began| now.saturating_sub(began) >= out) || push.left.is_some_and(|began| now.saturating_sub(began) >= PUSH_BLEND_OUT);
+        *state = (!ended).then_some(push);
+        if ended {
+            return [None, None];
+        }
+        let Some(began) = push.out else {
+            let (clip, time) = at(now);
+            return [layer(clip, time, fade), None];
+        };
+        // Into the Out: the last frame of the cycle underneath while the Out clip takes over.
+        let blend = (now.saturating_sub(began) as f32 / PUSH_BLEND_OUT as f32).min(1.0);
+        let out_time = now.saturating_sub(began);
+        if blend >= 1.0 {
+            return [layer(clips[3], out_time, fade), None];
+        }
+        [layer(clips[2], round, fade), layer(clips[3], out_time, blend)]
+    }
+}
+
 /// skate_vita: one NPC entity of upstream's ECS (its `NpcSkater`, `NpcReplay`, `NpcFade` and
 /// `NpcStanceTrack` components) and the puppet poses of its last two steps (render).
 #[derive(Clone)]
@@ -1492,10 +1659,21 @@ pub(crate) struct NpcEntity {
     pub replay: NpcReplay,
     pub fade: NpcFade,
     pub stance: NpcStanceTrack,
+    /// A challenge AI racer's clock and the lines it may take (None: an ambient skater).
+    pub race: Option<NpcRaceClock>,
+    pub filter: Option<Arc<Vec<[u8; 16]>>>,
+    /// The lines a racer has ridden (a jump past a dead end never goes back to one).
+    pub ridden: Vec<[u8; 16]>,
     pub pose: Option<crate::presentation::Snapshot>,
     pub previous_pose: Option<crate::presentation::Snapshot>,
+    /// The pose was not updated on some tick(s) (out of view): the next one starts from itself, not from the stale one.
+    pub pose_stale: bool,
     /// skate_vita: the resolved clip of each remembered phase ([`npc_puppet_layers_cached`]).
     pub clips: ClipCache,
+    /// skate_vita: the push stroke in progress ([`NpcPush`]).
+    pub push: Option<NpcPush>,
+    /// skate_vita: the walk or run of an NPC on foot ([`NpcGait`]).
+    pub gait: Option<NpcGait>,
 }
 
 /// skate_vita: the NPC skaters of the loaded world (upstream's `NpcSkaterIndex`, the entities,
@@ -1515,6 +1693,10 @@ pub(crate) struct NpcState {
     pub scores: NpcScoreClips,
     /// Buffers the pose step reuses.
     pub scratch: NpcPoseScratch,
+    /// The camera (position, forward) of the tick: an NPC behind it or past the fog is not posed (it cannot be seen).
+    pub view: Option<(Vec3, Vec3)>,
+    /// The skater a challenge's camera follows: posed wherever it is.
+    pub watched: Option<LivingWorldId>,
 }
 
 impl NpcState {
@@ -1542,7 +1724,7 @@ pub(crate) fn apply_records(decisions: &[Decision], state: &PopulationState, set
     let lines = npc_lines(state);
     for d in decisions {
         let Decision::Spawn(s) = d else { continue };
-        let SpawnChoice::Skater { line, character, slot } = &s.choice else { continue };
+        let SpawnChoice::Skater { line, character, slot, profile: _ } = &s.choice else { continue };
         if npcs.index.contains_key(&s.id) {
             continue;
         }
@@ -1563,12 +1745,17 @@ pub(crate) fn apply_records(decisions: &[Decision], state: &PopulationState, set
             s.id,
             NpcEntity {
                 replay: NpcReplay { cursor, branches: Vec::new(), tricks: Vec::new(), last: sample, previous: None, avoid: Default::default(), follow_target: None, body_gate: None },
-                fade: NpcFade { alpha: state.world.config.skaters.leave_fade.fade_in_alpha(0), ..NpcFade::default() },
+                fade: NpcFade { alpha: if state.world.is_scripted(s.id) { 1.0 } else { state.world.config.skaters.leave_fade.fade_in_alpha(0) }, ..NpcFade::default() },
                 stance,
+                race: state.world.is_scripted(s.id).then(NpcRaceClock::default),
+                filter: state.world.is_scripted(s.id).then(|| state.scripted_lines.clone()).flatten(),
+                ridden: Vec::new(),
                 npc,
                 pose: None,
                 previous_pose: None,
+                pose_stale: false,
                 clips: Vec::new(),
+                push: None, gait: None,
             },
         );
         npcs.events.push(NpcSkaterEvent::Spawned { id: s.id, character: character.clone(), line: *line });
@@ -1614,7 +1801,18 @@ pub(crate) fn advance(settings: &LivingWorldSettings, observers: &[skate_core::l
     let valid = &npcs.valid;
     for entity in npcs.index.values_mut() {
         let (npc, replay, fade) = (&entity.npc, &mut entity.replay, &mut entity.fade);
-        let elapsed = tick.saturating_sub(npc.spawn_tick) * FRAMES_PER_TICK;
+        let race = entity.race;
+        let mut jump_at = None;
+        let mut elapsed = tick.saturating_sub(npc.spawn_tick) * FRAMES_PER_TICK;
+        if let Some(clock) = race {
+            elapsed = elapsed.saturating_sub(clock.held).saturating_add_signed(clock.extra);
+        }
+        // A challenge skater's path filter hides the other lines from its line search (82458860 skips them).
+        let filtered = entity.filter.as_ref().map(|f| skate_core::living_world::replay::FilteredLines { inner: &*lines, ids: f.as_slice() });
+        let search: &dyn skate_core::living_world::replay::LineSource = match &filtered {
+            Some(f) => f,
+            None => &*lines,
+        };
         // The obstacle avoider holds the cursor back (`npc_avoid`); the fade keeps the spawn clock.
         let target = replay.follow_target.unwrap_or_else(|| elapsed.saturating_sub(replay.avoid.held_frames()));
         let mut out = Vec::new();
@@ -1640,10 +1838,40 @@ pub(crate) fn advance(settings: &LivingWorldSettings, observers: &[skate_core::l
             let tricks = TrickContext { mode: settings.npc_tricks.mode, params: settings.npc_tricks.params, profile: trick_profile.as_deref(), seed: npc.seed, slot_tricks: state.npc.tricks.slot_tricks_for(&npc.character) };
             let ctx = BranchContext { position, forward, speed, players: &players, others: &others, in_use: &in_use, preferred_skill: -1, online: false, chain, tricks, body: None, valid_lines };
             let mut decider = Decider::Decide(ctx);
-            replay.cursor.step(&*lines, &mut decider, &mut out);
+            replay.cursor.step(search, &mut decider, &mut out);
             if let Some(o) = order.iter_mut().find(|o| o.0 == npc.id) {
                 o.1 = replay.cursor.line;
                 o.2 = replay.cursor.node;
+            }
+        }
+        // A racer at a dead end (the race_dwtn_02 line that ends with no line within the chain radius: upstream's racers
+        // bail there and respawn): the puppet takes the nearest line of its set that it has not ridden, wherever it
+        // starts within `RACER_JUMP_MAX` metres, and its clock restarts on it.
+        if race.is_some() {
+            if !entity.ridden.contains(&replay.cursor.line) {
+                entity.ridden.push(replay.cursor.line);
+            }
+            if replay.cursor.finished {
+                let end = replay.last.as_ref().map(|s| s.position);
+                if let Some(end) = end {
+                    let mut best: Option<(f32, [u8; 16])> = None;
+                    search.for_each_line(&mut |l| {
+                        if entity.ridden.contains(&l.id) {
+                            return;
+                        }
+                        let Some(n) = l.nodes.first() else { return };
+                        let d = (0..3).map(|k| (n.position[k] - end[k]).powi(2)).sum::<f32>().sqrt();
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, l.id));
+                        }
+                    });
+                    if let Some((d, id)) = best.filter(|b| b.0 <= RACER_JUMP_MAX) {
+                        info!("NPC_RACE_JUMP #{} {}: dead end, {d:.1} m to the start of the next line", npc.id.serial, npc.character);
+                        replay.cursor = LineCursor::spawn(search, id, 0);
+                        replay.previous = None;
+                        jump_at = Some(elapsed);
+                    }
+                }
             }
         }
         for ev in out {
@@ -1680,13 +1908,21 @@ pub(crate) fn advance(settings: &LivingWorldSettings, observers: &[skate_core::l
         // (retail `sub_8246EA90` / `sub_8245A9B8`, removal below opacity 0.2): only once the
         // cursor has ended at a dead end (no line starts within the chain radius), holding the
         // last pose while fading.
-        fade.fade.update(&replay.cursor, &*lines, &fade_cfg);
-        let alpha = fade.fade.alpha(elapsed, &fade_cfg);
+        // A challenge racer never takes the ambient leave fade (its path filter gives it the next line of its set at a
+        // line end) and shows whole from its spawn on its slot (upstream b972 section 3).
+        if race.is_none() {
+            fade.fade.update(&replay.cursor, &*lines, &fade_cfg);
+        }
+        let alpha = if race.is_some() { 1.0 } else { fade.fade.alpha(elapsed, &fade_cfg) };
         if fade.alpha != alpha {
             fade.alpha = alpha;
         }
-        if fade.fade.should_despawn(elapsed, &fade_cfg) {
+        if race.is_none() && fade.fade.should_despawn(elapsed, &fade_cfg) {
             finished.push(npc.id);
+        }
+        if let (Some(at), Some(clock)) = (jump_at, entity.race.as_mut()) {
+            // The new line's clock starts now: the cursor sits at frame 0 and the target is this tick's elapsed time.
+            clock.held += at;
         }
         let Some(s) = replay.cursor.sample(&*lines, 0.0) else { continue };
         state.world.update_position(npc.id, s.position);
@@ -1736,7 +1972,8 @@ pub(crate) fn push_proxies(npcs: &NpcState, physics: &mut crate::physics::GamePh
 /// the stance bits each was built with, the fakie channel) is kept with the previous step's for
 /// the renderer.
 pub(crate) fn stance_and_pose(settings: &LivingWorldSettings, skater: &crate::physics::SkaterRuntime, state: &PopulationState, npcs: &mut NpcState) {
-    let NpcState { index, clip_data: clip_cache, scores, scratch, .. } = npcs;
+    let NpcState { index, clip_data: clip_cache, scores, scratch, view, watched, .. } = npcs;
+    let view = *view;
     let _scope = skate_core::profile::scope("z_npc_pose");
     let lines = npc_lines(state);
     let events = StanceEvents::with_overrides(&settings.skater_stance_events);
@@ -1778,12 +2015,31 @@ pub(crate) fn stance_and_pose(settings: &LivingWorldSettings, skater: &crate::ph
         }
         // `present_pose` at the step (render fraction 0: `sample.sub_frame` is 0, the same layers).
         let Some(s) = sample.or_else(|| replay.last.clone()) else { continue };
+        // Out of view (behind the camera, or past the fog's end): the pose is not worked out, it is the biggest part of an NPC's
+        // cost. Its cursor still advanced, so it is where it should be when it comes back; the pose then starts from itself.
+        if let Some((eye, forward)) = view.filter(|_| *watched != Some(npc.id)) {
+            let to = Vec3::from_array(s.position) - eye;
+            if to.length_squared() > POSE_RANGE * POSE_RANGE || to.dot(forward) < -POSE_BEHIND {
+                entity.pose_stale = true;
+                entity.push = None;
+                continue;
+            }
+        }
         if s.sub_frame != 0.0 {
             npc_puppet_layers_into(settings, scores, style, Some(skater), cursor, s.sub_frame, &mut entity.clips, layers);
             if layers.is_empty() {
                 layers.push(PuppetLayer { clip: usable(s.phase).to_owned(), time: (s.phase_frames as f32 + s.sub_frame) / 60.0, weight: 1.0, since: cursor.frames.saturating_sub(s.phase_frames), tree: None });
             }
         }
+        // After the stance step: the stroke is drawn over the riding pose and leaves the stance bits alone.
+        // Not while fakie (owner, 21 Dec: the stroke faced the board's nose, so it pushed backwards). NOT RETAIL: retail
+        // turns the body to push fakie; the puppet's body turn follows its top layer, so a turned stroke would pop.
+        let riding = !cursor.finished && !cursor.fakie && matches!(s.phase, ReplayPhase::Rolling | ReplayPhase::Crouched);
+        let lengths = |clip: &str| skater.animation.evaluator.clip_length(clip).ok().map(|seconds| (seconds * 60.0).round() as u64);
+        let wanted = || riding && lines.line(&cursor.line).is_some_and(|l| recorded_push(l, cursor.node, cursor.frame_in_segment, &PushSettings::default()));
+        layers.extend(NpcPush::step(&mut entity.push, cursor.frames, riding, cursor.fakie, Vec3::from_array(s.velocity).length(), lengths, wanted).into_iter().flatten());
+        let ground_speed = Vec3::new(s.velocity[0], 0.0, s.velocity[2]).length();
+        NpcGait::step(&mut entity.gait, layers, ground_speed, |clip| skater.animation.evaluator.clip_length(clip).is_ok());
         let translation = Vec3::from_array(s.position) + Vec3::from_array(super::npc_avoid::right_of(s.velocity)) * replay.avoid.offset;
         let natural = StanceFlags::natural(npc.stance);
         layer_flags.clear();
@@ -1811,7 +2067,7 @@ pub(crate) fn stance_and_pose(settings: &LivingWorldSettings, skater: &crate::ph
         }
         let bones: Vec<Mat4> = pose.globals.clone();
         let next = crate::presentation::Snapshot { root: Transform::from_translation(translation).with_rotation(rotation), bones, camera: Transform::IDENTITY, fov: 1.0 };
-        entity.previous_pose = entity.pose.take().or_else(|| Some(next.clone()));
+        entity.previous_pose = if std::mem::take(&mut entity.pose_stale) { Some(next.clone()) } else { entity.pose.take().or_else(|| Some(next.clone())) };
         entity.pose = Some(next);
     }
     // The built trees stay while NPCs use them; the most recently built few only (each is a few hundred KB on the
@@ -1820,6 +2076,11 @@ pub(crate) fn stance_and_pose(settings: &LivingWorldSettings, skater: &crate::ph
         grab_trees.drain(..grab_trees.len() - MAX_GRAB_TREES);
     }
 }
+
+/// An NPC farther than this from the camera (m) is not posed: the world's fog ends at 160 m.
+const POSE_RANGE: f32 = 170.0;
+/// ...nor one this far behind the camera's plane (m: the body's radius).
+const POSE_BEHIND: f32 = 2.5;
 
 /// TEST (11 Nov): the NPC skaters' stock graph trees (grab / grind / manual scored clips and tree layers, PR #52
 /// `3d14a7bb`) on or off; off = the puppet's phase clips as before the resync.
@@ -1854,4 +2115,78 @@ pub struct NpcPose {
 /// A character's look number (FNV-1a of its key): the renderer takes it modulo the looks it has.
 pub fn look_of(character: &str) -> u32 {
     character.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+#[cfg(test)]
+mod push_stroke_tests {
+    use super::*;
+
+    fn lengths(clip: &str) -> Option<u64> {
+        Some(if clip.ends_with("INTO") { 10 } else if clip.ends_with("CYC1") { 14 } else if clip.ends_with("CYC2") { 26 } else { 20 })
+    }
+
+    fn run(push: &mut Option<NpcPush>, now: u64, riding: bool, wanted: bool) -> Vec<(String, u64, f32)> {
+        NpcPush::step(push, now, riding, false, 2.0, lengths, || wanted).into_iter().flatten().map(|l| (l.clip.trim_start_matches("R_PUSH").to_owned(), (l.time * 60.0).round() as u64, l.weight)).collect()
+    }
+
+    #[test]
+    fn a_push_is_into_contact_and_round_again_while_wanted_then_out() {
+        let mut push = None;
+        assert!(run(&mut push, 100, true, false).is_empty() && push.is_none());
+        assert!(run(&mut push, 100, true, true).is_empty(), "weight 0 on the first frame");
+        assert_eq!(run(&mut push, 109, true, true), [("LSP_HSTR_N_0_INTO".to_owned(), 9, 0.5)]);
+        // Not wanted inside the stroke changes nothing: the foot finishes its way round.
+        assert_eq!(run(&mut push, 112, true, false)[0].0, "LSP_HSTR_N_0_CYC1");
+        assert_eq!(run(&mut push, 130, true, false)[0], ("LSP_HSTR_N_0_CYC2".to_owned(), 6, 1.0));
+        // Wanted at the end of CYC2: another push without the Into.
+        assert_eq!(run(&mut push, 150, true, true)[0], ("LSP_HSTR_N_0_CYC1".to_owned(), 0, 1.0));
+        // No longer wanted at the next: CYC2's end under the Out, then the Out alone, then riding.
+        let l = run(&mut push, 196, true, false);
+        assert_eq!((l[0].0.as_str(), l[0].1, l[1].0.as_str(), l[1].1, l[1].2), ("LSP_HSTR_N_0_CYC2", 26, "_L_N_OUT_MIDFRONT", 6, 0.5));
+        assert_eq!(run(&mut push, 204, true, true), [("_L_N_OUT_MIDFRONT".to_owned(), 14, 0.5)]);
+        assert!(run(&mut push, 210, true, false).is_empty() && push.is_none());
+    }
+
+    #[test]
+    fn leaving_the_ground_fades_the_stroke_and_a_fast_fakie_push_is_mongo() {
+        let mut push = None;
+        NpcPush::step(&mut push, 200, true, true, 6.0, lengths, || true);
+        let l = NpcPush::step(&mut push, 209, true, true, 2.0, lengths, || true);
+        assert_eq!(l[0].as_ref().unwrap().clip, "R_PUSHHSP_HSTR_MONGO_0_INTO");
+        assert_eq!(run(&mut push, 218, false, false)[0].2, 1.0);
+        assert_eq!(run(&mut push, 224, false, false)[0].2, 0.5);
+        assert!(run(&mut push, 230, false, false).is_empty() && push.is_none());
+    }
+}
+
+#[cfg(test)]
+mod gait_tests {
+    use super::*;
+
+    #[test]
+    fn a_moving_npc_on_foot_walks_and_runs() {
+        let stand = || vec![PuppetLayer { clip: OFF_BOARD_STAND.to_owned(), time: 1.0, weight: 1.0, since: 0, tree: None }];
+        let mut gait = None;
+        let mut layers = stand();
+        NpcGait::step(&mut gait, &mut layers, 0.0, |_| true);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].clip, OFF_BOARD_STAND);
+        // Setting off: the walk fades in over the stand, then plays alone.
+        let mut layers = stand();
+        NpcGait::step(&mut gait, &mut layers, 1.4, |_| true);
+        assert_eq!(layers.iter().map(|l| l.clip.as_str()).collect::<Vec<_>>(), [OFF_BOARD_STAND, OFF_BOARD_WALK]);
+        for _ in 0..30 {
+            layers = stand();
+            NpcGait::step(&mut gait, &mut layers, 1.4, |_| true);
+        }
+        assert_eq!((layers.len(), layers[0].clip.as_str()), (1, OFF_BOARD_WALK));
+        assert!(layers[0].time > 0.4, "the cycle runs on");
+        let mut layers = stand();
+        NpcGait::step(&mut gait, &mut layers, 5.0, |_| true);
+        assert_eq!(layers[1].clip, OFF_BOARD_RUN);
+        // Back on the board: forgotten.
+        let mut riding = vec![PuppetLayer { clip: "R_IDLE_RIDE_N_0_CYC".to_owned(), ..stand()[0].clone() }];
+        NpcGait::step(&mut gait, &mut riding, 5.0, |_| true);
+        assert_eq!(gait, None);
+    }
 }

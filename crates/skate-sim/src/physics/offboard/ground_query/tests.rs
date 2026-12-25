@@ -46,6 +46,7 @@ fn indexed_edges_sort_ids_and_preserve_shared_capacity() {
         island_flags: 0,
         static_edges: &static_edges,
         static_metadata: &[],
+        rails: None,
         primary_edges: PrimaryEdges::Normal {
             dynamic: &[],
             vehicles: &[],
@@ -151,6 +152,7 @@ fn actual_triangle_queries_preserve_pool_ties_group_filter_and_conditional_gate(
         island_flags: 0,
         static_edges: &[],
         static_metadata: &[],
+        rails: None,
         primary_edges: PrimaryEdges::Normal {
             dynamic: &[],
             vehicles: &[],
@@ -316,6 +318,7 @@ fn static_edges_read_in_place_match_the_converted_copy() {
         island_flags: 0,
         static_edges: if copy { &converted } else { &[] },
         static_metadata: if copy { &[] } else { &raw },
+        rails: None,
         primary_edges: PrimaryEdges::Normal { dynamic: &[], vehicles: &[] },
         indexed_edges: &[],
     };

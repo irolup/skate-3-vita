@@ -127,6 +127,8 @@ pub(crate) struct PropSounds {
     banks_missing: bool,
     /// `Prefetch::clears` when the shared banks were last requested (a clear forgets them).
     prefetched: Option<u64>,
+    /// When the shared banks last had nothing to do (unloaded after `SHARED_BANKS_IDLE`).
+    idle_since: Option<std::time::Instant>,
     /// The dynamic-object manager's current record key (`+0x38`, never cleared), its judder and generator.
     manager_key: u64,
     judder: Judder,
@@ -136,6 +138,10 @@ pub(crate) struct PropSounds {
     shift: f32,
     rng: Lcg,
 }
+
+/// skate_vita: seconds with no prop making a sound before the shared start and loop banks (about 4.5 MB resident) are
+/// unloaded (the next push asks for them again). The 24 Nov 2026 contest kept them all round and ran out of heap.
+const SHARED_BANKS_IDLE: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Default for PropSounds {
     fn default() -> Self {
@@ -147,6 +153,7 @@ impl Default for PropSounds {
             epoch: None,
             banks_missing: false,
             prefetched: None,
+            idle_since: None,
             manager_key: 0,
             judder: Judder::default(),
             eq: EqManager::default(),
@@ -273,6 +280,22 @@ impl PropSounds {
         // needs them (a push, a contact), not at every map's start: the Vita's heap has no room to spare.
         if state.prefetched.is_some() || incoming.iter().any(|s| s.audio.is_some() && (s.pushed || s.contact.is_some())) {
             prefetch_shared_banks(&mut state.prefetched, native, library);
+        }
+        // skate_vita: the shared banks go when no prop has made a sound for a while and no object is alive.
+        let wanted = incoming.iter().any(|s| s.audio.is_some() && (s.pushed || s.contact.is_some()));
+        if wanted || state.prefetched.is_none() || state.objects.iter().any(Option::is_some) {
+            state.idle_since = None;
+        } else {
+            let since = *state.idle_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= SHARED_BANKS_IDLE {
+                for stem in std::iter::once(moveable::START_BANK).chain(LOOP_BANKS) {
+                    native.unload_bank(stem);
+                    native.prefetch.drop_bank(stem);
+                }
+                state.prefetched = None;
+                state.idle_since = None;
+                println!("PROP_SOUNDS shared banks unloaded after {} s idle", SHARED_BANKS_IDLE.as_secs());
+            }
         }
         let calls = native.pending.map_or(0, |p| p.calls);
         if calls == 0 {

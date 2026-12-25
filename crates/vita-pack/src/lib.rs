@@ -3,6 +3,16 @@
 //! A pack is one container: a 56-byte header (magic, kind, kind version, payload
 //! length, blake3 hash of the payload) and a little-endian payload whose layout the
 //! kind's module defines. Packs hold retail-derived data and are never committed.
+/// A copy of `bytes` that reports a failed allocation instead of ending the game: the Vita's heap is nearly all in
+/// use while a challenge streams a district, and a block of this size may not be free (device 5 Dec: "memory
+/// allocation of 347956 bytes failed" in a tile load). The error starts with "out of memory": the loaders try again.
+pub fn try_to_vec(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(bytes.len()).map_err(|_| format!("out of memory copying {} bytes", bytes.len()))?;
+    v.extend_from_slice(bytes);
+    Ok(v)
+}
+
 pub mod cas;
 pub mod catalog;
 pub mod district;
@@ -10,6 +20,7 @@ pub mod files;
 pub mod map;
 pub mod skater;
 pub mod texture;
+pub mod water;
 mod wire;
 
 pub use wire::{Reader, Source, StreamReader, Writer};

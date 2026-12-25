@@ -79,6 +79,9 @@ pub(super) fn advance(
     for request in camera.simulation_rate_requests.drain(..) {
         if !physics.network_active { physics.clock.apply(request)?; }
     }
+    for request in camera.presentation_rate_requests.drain(..) {
+        if !physics.network_active { physics.clock.apply(request)?; }
+    }
     if physics.network_active { physics.clock = super::clock::SimulationClock::default(); }
     if physics.ticks == 0 {
         player_state::initialize(physics, skater)?;
@@ -129,6 +132,8 @@ pub(super) fn advance(
         physics.prop_dynamics.as_ref().map(|d| d.rail_poses(d.held())).unwrap_or_default(),
         physics.car_rails.clone(),
     );
+    // A park edit replaces the shared static rails (pose_park_piece): the trajectory reads the current ones.
+    skater.trajectory.follow_grind_world(&physics.grind_world);
     drop(rails);
     let teleported = input_phase::advance(
         physics,

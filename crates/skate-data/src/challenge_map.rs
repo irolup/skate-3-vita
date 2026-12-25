@@ -61,6 +61,12 @@ impl LocationUnlocks {
     /// The `LOCATIONS` lines of setup's `private/dlc-unlocks.json` (the player's DLC unlock files, b458); a fresh
     /// save's view when the file is missing.
     pub fn load(asset_root: &std::path::Path) -> Self {
+        let mut out = Self::load_dlc(asset_root);
+        out.locked.extend(career_locations(asset_root));
+        out
+    }
+
+    fn load_dlc(asset_root: &std::path::Path) -> Self {
         let path = asset_root.join("private/dlc-unlocks.json");
         let Ok(bytes) = std::fs::read(&path) else { return Self::default() };
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -70,6 +76,22 @@ impl LocationUnlocks {
             .collect();
         Self { granted, ..Self::default() }
     }
+}
+
+/// skate_vita (Phase 5 C5): the location names career rewards grant (kind 0 rows of setup's `progression.json`):
+/// locked on a fresh career until earned (Maloof vert and street, GVR).
+pub fn career_locations(asset_root: &std::path::Path) -> Vec<String> {
+    career_locations_in(&asset_root.join("private/progression.json"))
+}
+
+/// [`career_locations`] from a `progression.json` anywhere (an install older than the career has none).
+pub fn career_locations_in(path: &std::path::Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    value["rewards"].as_object().into_iter().flatten()
+        .filter(|(_, r)| r["kind"].as_u64() == Some(0))
+        .filter_map(|(_, r)| r["name"].as_str().filter(|n| !n.is_empty()).map(str::to_owned))
+        .collect()
 }
 
 /// Known `map_listing` names, so the tabs' hook ids read as words (other rows keep their vault key, `Hash_...`).
@@ -123,15 +145,6 @@ pub fn location_maps(entries: &[Collection], world_maps: &BTreeMap<String, Strin
     let worlds: Vec<&Collection> = entries.iter().filter(|e| class_is(e, WORLD_CLASS)).collect();
     let by_hash: BTreeMap<u64, &str> = worlds.iter().copied().map(|e| (key_hash(&e.key), e.key.as_str())).collect();
     let parent: BTreeMap<&str, &str> = worlds.iter().copied().map(|e| (e.key.as_str(), e.parent.as_str())).collect();
-    fn name_of<'a>(mut world: &'a str, parent: &BTreeMap<&'a str, &'a str>, maps: &BTreeMap<String, String>) -> Option<String> {
-        for _ in 0..16 {
-            if let Some(name) = maps.get(world) {
-                return Some(name.clone());
-            }
-            world = parent.get(world)?;
-        }
-        None
-    }
     entries
         .iter()
         .filter(|e| class_is(e, "fe_locations"))
@@ -139,7 +152,7 @@ pub fn location_maps(entries: &[Collection], world_maps: &BTreeMap<String, Strin
             // NOT RETAIL YET (b417): the DLC locations' District names a map_category (Maloof NYC), not a world, so
             // their World field picks the record; which field retail reads there is unverified.
             let world = [LOCATION_DISTRICT, LOCATION_WORLD].iter().find_map(|f| by_hash.get(&typed_ref_key(loc, f)?))?;
-            Some((loc.key.clone(), name_of(world, &parent, world_maps)?))
+            Some((loc.key.clone(), world_picture(world, &parent, world_maps)?))
         })
         .filter(|(_, name)| !name.is_empty())
         .collect()
@@ -147,10 +160,67 @@ pub fn location_maps(entries: &[Collection], world_maps: &BTreeMap<String, Strin
 
 const LOCATION_ICON: &str = "Hash_786255B8FF426A3D";
 const LOCATION_WORLD: &str = "Hash_7565CD2A80E93A5E";
-const ICON_CLASS: &str = "Hash_F788504A8D922CED";
-const ICON_NAME: &str = "Hash_FCFE787CCF2F775E";
+pub(crate) const ICON_CLASS: &str = "Hash_F788504A8D922CED";
+pub(crate) const ICON_NAME: &str = "Hash_FCFE787CCF2F775E";
 const WORLD_OFFSET: &str = "Hash_B88A4034D63E905E";
 const WORLD_MAP_INFO: &str = "Hash_20BBC594CD2FAEF8";
+
+/// The picture a `world` record shows: its own name in `maps`, else its parent's.
+fn world_picture<'a>(mut world: &'a str, parent: &BTreeMap<&'a str, &'a str>, maps: &BTreeMap<String, String>) -> Option<String> {
+    for _ in 0..16 {
+        if let Some(name) = maps.get(world) {
+            return Some(name.clone());
+        }
+        world = parent.get(world)?;
+    }
+    None
+}
+
+/// A `world` record's offset on its map (added to a locator's x / z) and its tMapInfo b1..b6, both inherited.
+fn world_place(collections: &crate::collections::Collections, world: &str) -> Option<([f32; 2], [i32; 6])> {
+    let hex = |data: &str, at: usize| data.get(at..at + 8).and_then(|h| u32::from_str_radix(h, 16).ok());
+    let offset = collections.field(WORLD_CLASS, world, WORLD_OFFSET).ok().map_or([0.0; 2], |f| [0, 8].map(|at| hex(&f.data, at).map_or(0.0, f32::from_bits)));
+    let info = collections.field(WORLD_CLASS, world, WORLD_MAP_INFO).ok()?;
+    let mut bounds = [0i32; 6];
+    for (i, b) in bounds.iter_mut().enumerate() {
+        *b = hex(&info.data, 8 + 8 * i)? as i32;
+    }
+    Some((offset, bounds))
+}
+
+/// `world` booleans: its map is loaded on its own (the skate.parks: no challenge icons), and it shares no icons with
+/// other worlds (`82649CD8`).
+const WORLD_OWN_PACKAGE: &str = "Hash_0C54AD24155E3220";
+const WORLD_EXCLUSIVE: &str = "Hash_D0CCFFEE345565A4";
+
+/// skate_vita: the challenges' Challenge Map pictures and markers (`8264A2A0`: the start locator plus the world's
+/// offset, the challenge's icon), by challenge id beside the locations'. `categories`: challenge id -> its
+/// `map_category` (`career-start.json`, tools/career_start_rows.py); without it a list shows all its icons.
+pub fn challenge_markers(baked: &mut Baked, collections: &crate::collections::Collections, world_maps: &BTreeMap<String, String>,
+    categories: &serde_json::Value) {
+    let worlds: Vec<&Collection> = collections.entries().iter().filter(|e| class_is(e, WORLD_CLASS)).collect();
+    let parent: BTreeMap<&str, &str> = worlds.iter().copied().map(|e| (e.key.as_str(), e.parent.as_str())).collect();
+    let by_hash: BTreeMap<u64, &str> = worlds.iter().copied().map(|e| (key_hash(&e.key), e.key.as_str())).collect();
+    let icons = map_icons(collections);
+    let flag = |world: &str, name: &str| collections.field(WORLD_CLASS, world, name).is_ok_and(|f| f.data.starts_with("01"));
+    for item in &baked.items {
+        let (Some(map), Some(location)) = (&item.map, &item.location) else { continue };
+        let Some(&world) = by_hash.get(&hash(&format!("dist_{}", map.to_ascii_lowercase()))) else { continue };
+        // A DLC world's picture comes with a menu export that was given the packs; without it no marker, or its icon would
+        // sit on the city map at a place of another map.
+        let Some(picture) = world_picture(world, &parent, world_maps) else { continue };
+        baked.pictures.insert(item.id.clone(), picture.clone());
+        if flag(world, WORLD_OWN_PACKAGE) {
+            continue;
+        }
+        let Some(icon) = item.icon.as_deref().and_then(|i| map_icon(&icons, i)) else { continue };
+        let Some((offset, bounds)) = world_place(collections, world) else { continue };
+        let point = [location.matrix[3][0] + offset[0], location.matrix[3][2] + offset[1]];
+        let area = if flag(world, WORLD_EXCLUSIVE) { world.to_owned() } else { picture };
+        let group = categories[item.id.as_str()].as_str().unwrap_or_default().to_owned();
+        baked.markers.insert(item.id.clone(), skate_core::menus::MapMarker { icon: icon.texture.clone(), point, bounds, group, area });
+    }
+}
 
 const ICON_MAX_DISTANCE: &str = "Hash_2CF25B33B439DDCD";
 
@@ -183,7 +253,11 @@ pub fn map_icons(collections: &crate::collections::Collections) -> BTreeMap<Stri
 
 /// A record by name: most keys are stored hashed, so `name` also matches its hash (retail's script lookup, b571).
 pub fn map_icon<'a>(icons: &'a BTreeMap<String, MapIcon>, name: &str) -> Option<&'a MapIcon> {
-    icons.get(name).or_else(|| icons.get(&format!("Hash_{:016X}", hash(name))))
+    icons.get(name).or_else(|| icons.get(&format!("Hash_{:016X}", hash(name)))).or_else(|| {
+        // A `Hash_<key>` reference (setup could not name it) finds the named record.
+        let key = name.strip_prefix("Hash_").and_then(|h| u64::from_str_radix(h, 16).ok())?;
+        icons.iter().find(|(k, _)| key_hash(k) == key).map(|(_, v)| v)
+    })
 }
 
 /// What a location's Challenge Map marker needs besides its locator (research b264 / b265).
@@ -229,7 +303,12 @@ pub fn location_markers(collections: &crate::collections::Collections) -> BTreeM
 }
 
 /// A `Hash_XXXXXXXXXXXXXXXX` key, or `hash(name)` for a readable one.
-fn key_hash(key: &str) -> u64 {
+pub(crate) fn key_hash(key: &str) -> u64 {
+    key_hash_pub(key)
+}
+
+/// [`key_hash`] for other crates (a `Hash_<16 hex>` key, or the hash of a readable one).
+pub fn key_hash_pub(key: &str) -> u64 {
     key.strip_prefix("Hash_").and_then(|h| u64::from_str_radix(h, 16).ok()).unwrap_or_else(|| hash(key))
 }
 
@@ -288,6 +367,14 @@ impl<'a> Inherited<'a> {
 /// The tree under `root` as map nodes, folders in retail's sort order (b451).
 pub fn load(entries: &[Collection], root: &str, rules: &LocationRules, unlocks: &LocationUnlocks,
     label_text: &dyn Fn(&str) -> Option<String>) -> Vec<MapNode> {
+    load_with_locks(entries, root, rules, unlocks, label_text, false).0
+}
+
+/// skate_vita (Phase 5 C5): [`load`], and with `keep_locked` the leaves a locked location would hide are kept and
+/// listed (leaf key -> location name): the game shows them when the unlock store grants the name (`MenuData::map_locks`).
+pub fn load_with_locks(entries: &[Collection], root: &str, rules: &LocationRules, unlocks: &LocationUnlocks,
+    label_text: &dyn Fn(&str) -> Option<String>, keep_locked: bool) -> (Vec<MapNode>, BTreeMap<String, String>) {
+    let mut locks = BTreeMap::new();
     let categories: BTreeMap<u64, &Collection> =
         entries.iter().filter(|e| class_is(e, CATEGORY_CLASS)).map(|e| (key_hash(&e.key), e)).collect();
     let names: BTreeMap<u64, &str> = KNOWN_LISTINGS.iter().map(|n| (hash(n), *n)).collect();
@@ -333,9 +420,13 @@ pub fn load(entries: &[Collection], root: &str, rules: &LocationRules, unlocks: 
                 let world = hash(world);
                 for loc in &locations {
                     let in_world = inherited.get(loc, LOCATION_WORLD).and_then(|d| u64::from_str_radix(d.get(0..16)?, 16).ok()) == Some(world);
-                    let shown = inherited.get(loc, LOCATION_SHOWN).is_some_and(|d| d.trim_start_matches('0') != "")
-                        || unlocks.unlocked(inherited.get(loc, LOCATION_NAME).unwrap_or(&loc.key));
-                    if in_world && shown {
+                    let always = inherited.get(loc, LOCATION_SHOWN).is_some_and(|d| d.trim_start_matches('0') != "");
+                    let name = inherited.get(loc, LOCATION_NAME).unwrap_or(&loc.key);
+                    let shown = always || unlocks.unlocked(name);
+                    if in_world && (shown || keep_locked) {
+                        if !shown {
+                            locks.insert(loc.key.clone(), name.to_owned());
+                        }
                         leaf(loc, EntryKind::FeLocation, text(loc, LOCATION_LABEL).unwrap_or(&loc.key));
                     }
                 }
@@ -350,7 +441,7 @@ pub fn load(entries: &[Collection], root: &str, rules: &LocationRules, unlocks: 
             // Retail folder sort (82647EA0, comparator 82647B80, b451): category order, then label text; ours stable.
             let display = |label: &str| label_text(label).unwrap_or_else(|| label.to_owned());
             leaves.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| collate(&display(&a.2), &display(&b.2), COLLATION)));
-            // A map_category header row before each category run (b454); uncategorised leaves get none (NOT RETAIL YET).
+            // A map_category header row before each category run (b454); uncategorized leaves get none (NOT RETAIL YET).
             let mut kinds: Vec<&str> = leaves.iter().filter_map(|l| l.1.map(|c| c.key.as_str())).collect();
             kinds.dedup();
             let lone = inherited.get(row, FOLDER_LONE_HEADERLESS).is_some_and(|d| d.trim_start_matches('0') != "") && kinds.len() == 1;
@@ -370,8 +461,211 @@ pub fn load(entries: &[Collection], root: &str, rules: &LocationRules, unlocks: 
             queue.push((key_hash(&row.key), entry));
         }
     }
-    nodes
+    (nodes, locks)
 }
+
+/// What the challenge folders test per challenge (research b1054 §3: the GlobalData row's fields), from setup's
+/// `challenges.json` `map_items`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ChallengeItem {
+    pub id: String,
+    pub challenge_type: u32,
+    #[serde(default)]
+    pub title_id: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub teams: bool,
+    #[serde(default)]
+    pub debug_only: bool,
+    /// The map name and the sign-up spot a Sign Up teleports to (Location, b911 §2).
+    #[serde(default)]
+    pub map: Option<String>,
+    #[serde(default)]
+    pub location: Option<ItemLocation>,
+    /// In the map's item pool (a skatercollections `challenges` row; the bank's family rows are not).
+    #[serde(default)]
+    pub pool: bool,
+    /// The HUD minimap icon: its fe_map_icons record key (field 0xE616ACDF5A36BFAC; research b574).
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// Which challenges the HUD minimap's challenge group shows (MiniMapManager group A; 8254DC68 add, 8254DF70 refill;
+/// research b574). Retail values as defaults; a mod can replace them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudMinimapRule {
+    /// ChallengeTypes never added: 4, own the spot 9, 0x2A, 0x33.
+    pub excluded_types: Vec<u32>,
+    /// ChallengeTypes added only when a MapCategoryTags entry is one of the strings (0x20 1-Ups: "Pro" or "Map",
+    /// strings 0x82237888 / 0x8223788C).
+    pub tag_gated: Vec<(u32, Vec<String>)>,
+}
+
+impl Default for HudMinimapRule {
+    fn default() -> Self {
+        Self { excluded_types: vec![4, 9, 0x2A, 0x33], tag_gated: vec![(0x20, vec!["Pro".into(), "Map".into()])] }
+    }
+}
+
+impl HudMinimapRule {
+    /// The add test (8254DC68: type, then the icon record resolves) and the refill test (8254DF70: the start locator,
+    /// 82D53ED8 = Location, is set). `map` is the current map; retail compares the challenge's world with the current
+    /// location (82D53D70) [inferred: one world per map here].
+    pub fn shows(&self, item: &ChallengeItem, map: &str, icons: &BTreeMap<String, MapIcon>) -> bool {
+        let typed = !self.excluded_types.contains(&item.challenge_type)
+            && self.tag_gated.iter().filter(|(t, _)| *t == item.challenge_type).all(|(_, tags)| item.tags.iter().any(|g| tags.contains(g)));
+        typed && item.icon.as_deref().is_some_and(|i| map_icon(icons, i).is_some()) && item.location.is_some()
+            && item.map.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(map))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ItemLocation {
+    pub matrix: [[f32; 4]; 4],
+}
+
+/// The tab filters (b1054 §1): `active` (activated, not passed), `completed` (Owned or Killed), `all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabRule {
+    Active,
+    Passed,
+    All,
+}
+
+impl TabRule {
+    /// The key [`retail_tab_rules`] reads it back from.
+    pub fn name(self) -> &'static str {
+        match self {
+            TabRule::Active => "active",
+            TabRule::Passed => "completed",
+            TabRule::All => "all",
+        }
+    }
+}
+
+/// One challenge folder filter as data (b1054 §1 / §5): the types it takes, a tag it needs, tags it refuses, whether
+/// a team challenge also passes, whether DebugOnly rows are refused. Mods can add or retarget a rule by filter key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FolderRule {
+    pub types: Vec<u32>,
+    pub require_tag: Option<String>,
+    pub exclude_tags: Vec<String>,
+    pub teams: bool,
+    pub exclude_debug: bool,
+}
+
+impl FolderRule {
+    pub fn accepts(&self, item: &ChallengeItem) -> bool {
+        let typed = self.types.contains(&item.challenge_type) || (self.teams && item.teams);
+        let typed = typed || (self.types.is_empty() && self.require_tag.is_some());
+        typed
+            && self.require_tag.as_ref().is_none_or(|t| item.tags.contains(t))
+            && !self.exclude_tags.iter().any(|t| item.tags.contains(t))
+            && !(self.exclude_debug && item.debug_only)
+    }
+}
+
+/// The retail rules (b1054 §1; types: Tutorial 0, Film 7, Street 8, OwnTheSpot 9, Vert 15, DeathRace 19, Follow 23,
+/// HallOfMeat 31, OneUp 32, AnywherePhoto 37, SpotPhoto 38, AnywhereFilm 39, OwnTheLot 52). `skateschool`'s body is
+/// commented out in retail: it never accepts, so its folder is always dropped.
+pub fn retail_folder_rules() -> BTreeMap<String, FolderRule> {
+    let pro = || vec!["Pro".to_owned()];
+    let pro_gs = || vec!["Pro".to_owned(), "GettingStarted".to_owned()];
+    let rule = |types: &[u32], exclude: Vec<String>| FolderRule { types: types.to_vec(), exclude_tags: exclude, ..Default::default() };
+    let mut rules = BTreeMap::new();
+    rules.insert("sp_team".into(), FolderRule { types: vec![37, 39], teams: true, ..Default::default() });
+    rules.insert("1up".into(), rule(&[32], pro()));
+    rules.insert("deathrace".into(), rule(&[19], pro()));
+    rules.insert("film".into(), rule(&[7], pro_gs()));
+    rules.insert("followtheleader".into(), rule(&[23], pro_gs()));
+    rules.insert("gettingstarted".into(), FolderRule { require_tag: Some("GettingStarted".into()), ..Default::default() });
+    rules.insert("hallofmeat".into(), rule(&[31], pro()));
+    rules.insert("otl".into(), FolderRule { types: vec![52], exclude_debug: true, ..Default::default() });
+    rules.insert("ots".into(), rule(&[9], Vec::new()));
+    rules.insert("photo".into(), rule(&[38], pro_gs()));
+    rules.insert("pro".into(), FolderRule { require_tag: Some("Pro".into()), ..Default::default() });
+    rules.insert("promotional".into(), rule(&[37, 39], Vec::new()));
+    rules.insert("skateschool".into(), FolderRule::default());
+    rules.insert("street".into(), rule(&[8], pro()));
+    rules.insert("training".into(), rule(&[0], pro()));
+    rules.insert("vert".into(), rule(&[15], pro()));
+    rules
+}
+
+pub fn retail_tab_rules() -> BTreeMap<String, TabRule> {
+    [("active", TabRule::Active), ("completed", TabRule::Passed), ("all", TabRule::All)].into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+/// The Challenge Map's challenge pool: the `challenges` rows (class 0x8876E0B556740E36) in vault order (b1054 §3).
+pub fn pool(entries: &[Collection]) -> Vec<String> {
+    entries.iter().filter(|e| class_is(e, "challenges")).map(|e| e.key.clone()).collect()
+}
+
+/// A challenge folder of the tree: its node, its tab's rule and its own filter key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChallengeFolder {
+    pub folder: EntryRef,
+    pub tab: EntryRef,
+    pub tab_rule: TabRule,
+    pub filter: String,
+}
+
+/// The listing rows under `root` whose filter is a challenge folder rule, under a tab whose filter is a tab rule.
+pub fn challenge_folders(entries: &[Collection], root: &str, folders: &BTreeMap<String, FolderRule>,
+    tabs: &BTreeMap<String, TabRule>) -> Vec<ChallengeFolder> {
+    let names: BTreeMap<u64, &str> = KNOWN_LISTINGS.iter().map(|n| (hash(n), *n)).collect();
+    let id_of = |key: &str| names.get(&key_hash(key)).map_or_else(|| key.to_owned(), |n| (*n).to_owned());
+    let filters: BTreeMap<u64, &Collection> = entries.iter().filter(|e| class_is(e, "map_filter")).map(|e| (key_hash(&e.key), e)).collect();
+    let listings: Vec<&Collection> = entries.iter().filter(|e| class_is(e, "map_listing")).collect();
+    let filter_of = |row: &Collection| ref_spec(row, LISTING_FILTER).filter(|(c, _)| *c == hash("map_filter"))
+        .and_then(|(_, k)| filters.get(&k)).map(|f| f.key.clone());
+    let mut out = Vec::new();
+    for tab in listings.iter().filter(|r| key_hash(&r.parent) == key_hash(root)) {
+        let Some(rule) = filter_of(tab).and_then(|f| tabs.get(&f).copied()) else { continue };
+        let tab_entry = EntryRef::map(EntryKind::MapListing, &id_of(&tab.key));
+        for folder in listings.iter().filter(|r| key_hash(&r.parent) == key_hash(&tab.key)) {
+            if let Some(filter) = filter_of(folder).filter(|f| folders.contains_key(f)) {
+                out.push(ChallengeFolder { folder: EntryRef::map(EntryKind::MapListing, &id_of(&folder.key)), tab: tab_entry.clone(),
+                    tab_rule: rule, filter });
+            }
+        }
+    }
+    out
+}
+
+/// The challenge leaves of every folder for the player's status (82D0C1C0 tab pool, then 82D0C890 the folder rule,
+/// b1054 §2): an item passes its tab's rule and the folder's. `pool` keeps the map's item pool order (the
+/// skatercollections `challenges` rows, DebugOnly ones left out); leaves sort by their label's text like the other
+/// folders (82647EA0). Returns the leaves and the folders left empty (retail drops those, b1054 §2).
+pub fn challenge_leaves(folders: &[ChallengeFolder], rules: &BTreeMap<String, FolderRule>, pool: &[&ChallengeItem],
+    active: &dyn Fn(&str) -> bool, passed: &dyn Fn(&str) -> bool, label_text: &dyn Fn(&str) -> Option<String>)
+    -> (Vec<MapNode>, Vec<EntryRef>) {
+    let mut nodes = Vec::new();
+    let mut empty = Vec::new();
+    for f in folders {
+        let Some(rule) = rules.get(&f.filter) else { continue };
+        let mut leaves: Vec<(String, &ChallengeItem)> = pool.iter().copied()
+            .filter(|i| match f.tab_rule { TabRule::Active => active(&i.id), TabRule::Passed => passed(&i.id), TabRule::All => true })
+            .filter(|i| rule.accepts(i))
+            .map(|i| {
+                let label = i.title_id.clone().unwrap_or_else(|| i.id.clone());
+                (label_text(&label).unwrap_or_else(|| label.clone()), i)
+            })
+            .collect();
+        if leaves.is_empty() {
+            empty.push(f.folder.clone());
+            continue;
+        }
+        leaves.sort_by(|a, b| collate(&a.0, &b.0, COLLATION));
+        for (order, (_, i)) in leaves.into_iter().enumerate() {
+            nodes.push(MapNode { entry: EntryRef::map(EntryKind::Challenge, &i.id), parent: Some(f.folder.clone()),
+                label: i.title_id.clone().unwrap_or_else(|| i.id.clone()), order: order as i32 });
+        }
+    }
+    (nodes, empty)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -551,12 +845,48 @@ mod tests {
         std::fs::write(root.join("private/dlc-unlocks.json"), r#"{"version":1,"unlocks":[
             {"source":"Time is Money","file":"a.unlock","kind":"LOCATIONS","name":"late_spot"},
             {"source":"x","file":"b.unlock","kind":"CHARACTERS","name":"gamestart"}]}"#).unwrap();
+        // Phase 5 C5: the career's location rewards (kind 0) are locked on a fresh save.
+        std::fs::write(root.join("private/progression.json"), r#"{"rewards":{"gvr_unlock":{"kind":0,"name":"late_spot"},
+            "deck":{"kind":5,"name":"x"},"empty":{"kind":0,"name":null}}}"#).unwrap();
         let loaded = LocationUnlocks::load(&root);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(loaded.granted, ["late_spot".to_owned()].into());
+        assert!(loaded.locked.contains("late_spot") && loaded.locked.contains("gamestart") && loaded.locked.len() == 3);
+        // The bake keeps locked leaves with their names, for the game to show when the store grants them.
+        let mut unlocks = LocationUnlocks::default();
+        unlocks.locked.insert("late_spot".into());
+        let (nodes, locks) = load_with_locks(&entries, "progression", &LocationRules::default(), &unlocks, &|_| None, true);
+        assert_eq!(nodes.iter().filter(|n| n.entry.kind == EntryKind::FeLocation).count(), 4, "every leaf kept");
+        assert_eq!(locks, BTreeMap::from([("gamestart".to_owned(), "gamestart".to_owned()), ("late_spot".to_owned(), "late_spot".to_owned())]));
         assert_eq!(LocationUnlocks::load(std::path::Path::new("missing")), LocationUnlocks::default());
     }
     /// The real tree: four tabs, the seven location folders in retail order, Downtown's 14 locations.
+    #[test]
+    #[ignore = "requires the converted vault and challenges.json (SKATE3_ASSET_ROOT)"]
+    fn the_retail_challenge_folders_fill_from_the_installed_items() {
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("SKATE3_ASSET_ROOT"));
+        let collections = crate::collections::Collections::load(&root).unwrap();
+        let folders = challenge_folders(collections.entries(), "progression", &retail_folder_rules(), &retail_tab_rules());
+        #[derive(serde::Deserialize)]
+        struct File { map_items: Vec<ChallengeItem> }
+        let file: File = serde_json::from_slice(&std::fs::read(root.join("private/challenges.json")).unwrap()).unwrap();
+        let pool: Vec<&ChallengeItem> = file.map_items.iter().filter(|i| i.pool && !i.debug_only).collect();
+        eprintln!("folders {} pool {} items {}", folders.len(), pool.len(), file.map_items.len());
+        assert!(folders.len() >= 30, "the challenge folders of the Active, Completed and All tabs");
+        let (leaves, _) = challenge_leaves(&folders, &retail_folder_rules(), &pool, &|id| id == "tut_sksc_01" || id == "ftl_univ_02", &|_| false, &|_| None);
+        let active: Vec<(&str, &str)> = leaves.iter().filter(|n| folders.iter().any(|f| Some(&f.folder) == n.parent.as_ref() && f.tab_rule == TabRule::Active))
+            .map(|n| (n.parent.as_ref().unwrap().id.as_str(), n.entry.id.as_str())).collect();
+        eprintln!("active leaves {active:?}");
+        let base = load(collections.entries(), "progression", &LocationRules::default(), &LocationUnlocks::default(), &|_| None);
+        let tab = EntryRef::map(EntryKind::MapListing, "progression_active");
+        for n in base.iter().filter(|n| n.parent.as_ref() == Some(&tab)) {
+            let kids = base.iter().filter(|k| k.parent.as_ref() == Some(&n.entry)).count();
+            let rule = folders.iter().find(|f| f.folder == n.entry).map(|f| f.filter.as_str());
+            eprintln!("tab child {:?} {:?} label {:?} order {} base kids {kids} rule {rule:?}", n.entry.kind, n.entry.id, n.label, n.order);
+        }
+        assert!(active.iter().any(|(_, id)| *id == "tut_sksc_01") && active.iter().any(|(_, id)| *id == "ftl_univ_02"));
+    }
+
     #[test]
     #[ignore = "requires the converted vault (SKATE3_ASSET_ROOT with private/stock/skater-collections.json)"]
     fn the_retail_progression_tree() {
@@ -612,6 +942,54 @@ mod tests {
         // The friend-film key script 82849DE8 uses, by name.
         assert_eq!(map_icon(&icons, "challenge_friendfilm_visualindicator").map(|i| i.texture.as_str()), Some("mini_teleport"));
     }
+
+    #[test]
+    fn challenge_folders_keep_what_passes_the_tab_and_the_folder_rule_and_drop_empty_ones() {
+        let item = |id: &str, t: u32, tags: &[&str]| ChallengeItem { id: id.into(), challenge_type: t, title_id: Some(id.into()),
+            tags: tags.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let items = [item("photo_a", 38, &[]), item("1up_a", 32, &["Pro"]), item("film_anyw_a", 39, &[]), item("film_gs", 7, &["GettingStarted"]),
+            item("photo_done", 38, &[])];
+        let pool: Vec<&ChallengeItem> = items.iter().collect();
+        let tab = EntryRef::map(EntryKind::MapListing, "progression_active");
+        let folder = |f: &str| ChallengeFolder { folder: EntryRef::map(EntryKind::MapListing, f), tab: tab.clone(), tab_rule: TabRule::Active, filter: f.into() };
+        let folders: Vec<ChallengeFolder> = ["photo", "1up", "pro", "promotional", "sp_team", "gettingstarted", "film"].iter().map(|f| folder(f)).collect();
+        let rules = retail_folder_rules();
+        let (leaves, empty) = challenge_leaves(&folders, &rules, &pool, &|id| id != "photo_done", &|id| id == "photo_done", &|_| None);
+        let at = |f: &str| -> Vec<&str> { leaves.iter().filter(|n| n.parent.as_ref().is_some_and(|p| p.id == f)).map(|n| n.entry.id.as_str()).collect() };
+        assert_eq!(at("photo"), ["photo_a"], "a passed challenge is not active");
+        assert_eq!(at("pro"), ["1up_a"], "the 1-Ups are Pro challenges");
+        assert_eq!(at("promotional"), ["film_anyw_a"]);
+        assert_eq!(at("sp_team"), ["film_anyw_a"], "anywhere types also sit in the team folder");
+        assert_eq!(at("gettingstarted"), ["film_gs"]);
+        assert!(at("film").is_empty(), "a GettingStarted film stays out of the film folder");
+        let empty: Vec<&str> = empty.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(empty, ["1up", "film"], "empty folders are dropped (b1054 §2)");
+        assert!(leaves.iter().all(|n| n.entry.kind == EntryKind::Challenge));
+    }
+
+    #[test]
+    fn the_hud_minimap_shows_typed_located_challenges_of_this_map() {
+        let icons: BTreeMap<String, MapIcon> =
+            [("challenge_1up".to_owned(), MapIcon { texture: "mini_1up".into(), max_distance: 0.0 })].into();
+        let item = |kind: u32, tags: &[&str]| ChallengeItem {
+            id: "c".into(), challenge_type: kind, tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            map: Some("DownTown".into()), location: Some(ItemLocation::default()), icon: Some("challenge_1up".into()),
+            ..Default::default()
+        };
+        let rule = HudMinimapRule::default();
+        assert!(rule.shows(&item(7, &[]), "downtown", &icons));
+        for excluded in [4, 9, 0x2A, 0x33] {
+            assert!(!rule.shows(&item(excluded, &[]), "DownTown", &icons), "type {excluded} (8254DC68)");
+        }
+        assert!(!rule.shows(&item(0x20, &[]), "DownTown", &icons), "a 1-Up needs a Pro or Map tag");
+        assert!(rule.shows(&item(0x20, &["Pro"]), "DownTown", &icons));
+        assert!(rule.shows(&item(0x20, &["GettingStarted", "Map"]), "DownTown", &icons));
+        assert!(!rule.shows(&item(7, &[]), "University", &icons), "another map");
+        assert!(!rule.shows(&ChallengeItem { location: None, ..item(7, &[]) }, "DownTown", &icons), "no start locator");
+        assert!(!rule.shows(&ChallengeItem { icon: Some("no_record".into()), ..item(7, &[]) }, "DownTown", &icons));
+        let by_hash = format!("Hash_{:016X}", hash("challenge_1up"));
+        assert!(rule.shows(&ChallengeItem { icon: Some(by_hash), ..item(7, &[]) }, "DownTown", &icons), "Hash_ keys resolve");
+    }
 }
 
 /// skate_vita: the Challenge Map as the Vita reads it (vita-bake writes it into ui.pak: the device does not load the
@@ -625,6 +1003,48 @@ pub struct Baked {
     pub teleports: BTreeMap<String, (String, [[f32; 4]; 4])>,
     /// The listings retail shows only with Debug Menus on (`debug_listings`, upstream `74c124a`).
     pub debug: std::collections::BTreeSet<String>,
+    /// skate_vita (Phase 5 C5): the location leaves kept although locked (leaf key -> location name).
+    pub locks: BTreeMap<String, String>,
+    /// skate_vita (Phase 5 C11): the challenge folders and the map's item pool (empty without setup's `map_items`).
+    pub folders: Vec<ChallengeFolder>,
+    pub items: Vec<ChallengeItem>,
+}
+
+/// skate_vita (Phase 5 C11): setup's `challenges.json` `map_items` that the map can list (in the pool, not
+/// DebugOnly); an older export has none.
+pub fn pool_items(challenges: &serde_json::Value) -> Vec<ChallengeItem> {
+    challenges["map_items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| serde_json::from_value::<ChallengeItem>(v.clone()).ok())
+        .filter(|i| i.pool && !i.debug_only)
+        .collect()
+}
+
+/// The map's tree for the player's status (upstream skate-game `ChallengeLeaves::nodes`): the challenge leaves in
+/// their folders, empty challenge folders dropped (b1054 §2), a tab's team spacer only after a non-empty team folder.
+pub fn challenge_tree(base: &[MapNode], folders: &[ChallengeFolder], rules: &BTreeMap<String, FolderRule>, items: &[ChallengeItem],
+    active: &dyn Fn(&str) -> bool, passed: &dyn Fn(&str) -> bool, label_text: &dyn Fn(&str) -> Option<String>) -> Vec<MapNode> {
+    let pool: Vec<&ChallengeItem> = items.iter().collect();
+    let (leaves, empty) = challenge_leaves(folders, rules, &pool, active, passed, label_text);
+    let empty_teams: Vec<&EntryRef> = folders.iter().filter(|f| f.filter == "sp_team" && empty.contains(&f.folder)).map(|f| &f.tab).collect();
+    let rows: Vec<&EntryRef> = folders.iter().map(|f| &f.folder).collect();
+    let tabs: Vec<&EntryRef> = folders.iter().map(|f| &f.tab).collect();
+    let spacer = |n: &MapNode| n.label.trim().is_empty();
+    // A challenge tab's pool holds challenge rows only (the tab filter, 82D0C1C0), so its other folders (the DLC packs'
+    // location folders) end up empty and are dropped like any empty folder. NOT RETAIL YET: the DLC challenge folders'
+    // own rules are not read (b1054 open 3).
+    let dropped: Vec<&EntryRef> = base.iter()
+        .filter(|n| n.parent.as_ref().is_some_and(|p| tabs.contains(&p)) && !rows.contains(&&n.entry) && !spacer(n))
+        .map(|n| &n.entry).collect();
+    let mut nodes: Vec<MapNode> = base.iter()
+        .filter(|n| !empty.contains(&n.entry) && !dropped.contains(&&n.entry) && !n.parent.as_ref().is_some_and(|p| dropped.contains(&p)))
+        .filter(|n| !(spacer(n) && !rows.contains(&&n.entry) && n.parent.as_ref().is_some_and(|p| empty_teams.contains(&p))))
+        .cloned()
+        .collect();
+    nodes.extend(leaves);
+    nodes
 }
 
 /// skate-game `retail_menus::challenge_map` over the collections, the set's world maps and `teleports.json`.
@@ -662,15 +1082,19 @@ pub fn bake(collections: &crate::collections::Collections, world_maps: &BTreeMap
         .filter_map(|(key, m)| {
             let (_, matrix) = teleports.get(&key)?;
             let point = [matrix[3][0] + m.offset[0], matrix[3][2] + m.offset[1]];
-            Some((key, skate_core::menus::MapMarker { icon: m.icon, point, bounds: m.bounds }))
+            Some((key, skate_core::menus::MapMarker { icon: m.icon, point, bounds: m.bounds, group: String::new(), area: String::new() }))
         })
         .collect();
+    let (nodes, locks) = load_with_locks(collections.entries(), "progression", &LocationRules::default(), unlocks, &label_text, true);
     Baked {
-        nodes: load(collections.entries(), "progression", &LocationRules::default(), unlocks, &label_text),
+        nodes,
+        locks,
         pictures: location_maps(collections.entries(), world_maps),
         markers,
         teleports,
         debug: debug_listings(collections.entries()),
+        folders: challenge_folders(collections.entries(), "progression", &retail_folder_rules(), &retail_tab_rules()),
+        items: Vec::new(),
     }
 }
 
@@ -683,9 +1107,14 @@ impl Baked {
                 "entry": entry(&n.entry), "parent": n.parent.as_ref().map(entry), "label": n.label, "order": n.order,
             })).collect::<Vec<_>>(),
             "pictures": self.pictures,
-            "markers": self.markers.iter().map(|(k, m)| (k.clone(), json!({"icon": m.icon, "point": m.point, "bounds": m.bounds}))).collect::<serde_json::Map<_, _>>(),
+            "markers": self.markers.iter().map(|(k, m)| (k.clone(), json!({"icon": m.icon, "point": m.point, "bounds": m.bounds, "group": m.group, "area": m.area}))).collect::<serde_json::Map<_, _>>(),
             "teleports": self.teleports.iter().map(|(k, (map, matrix))| (k.clone(), json!({"map": map, "matrix": matrix}))).collect::<serde_json::Map<_, _>>(),
             "debug": self.debug,
+            "locks": self.locks,
+            "folders": self.folders.iter().map(|f| json!({
+                "folder": entry(&f.folder), "tab": entry(&f.tab), "rule": f.tab_rule.name(), "filter": f.filter,
+            })).collect::<Vec<_>>(),
+            "items": self.items,
         })
     }
 
@@ -704,7 +1133,8 @@ impl Baked {
         for (k, m) in v["markers"].as_object().ok_or_else(|| bad("markers"))? {
             let point = serde_json::from_value(m["point"].clone()).map_err(|_| bad("marker point"))?;
             let bounds = serde_json::from_value(m["bounds"].clone()).map_err(|_| bad("marker bounds"))?;
-            baked.markers.insert(k.clone(), skate_core::menus::MapMarker { icon: m["icon"].as_str().unwrap_or_default().to_owned(), point, bounds });
+            let text = |name: &str| m[name].as_str().unwrap_or_default().to_owned();
+            baked.markers.insert(k.clone(), skate_core::menus::MapMarker { icon: text("icon"), point, bounds, group: text("group"), area: text("area") });
         }
         for (k, t) in v["teleports"].as_object().ok_or_else(|| bad("teleports"))? {
             let matrix = serde_json::from_value(t["matrix"].clone()).map_err(|_| bad("teleport matrix"))?;
@@ -712,6 +1142,13 @@ impl Baked {
         }
         // Older bakes have none.
         baked.debug = serde_json::from_value(v["debug"].clone()).unwrap_or_default();
+        baked.locks = serde_json::from_value(v["locks"].clone()).unwrap_or_default();
+        for f in v["folders"].as_array().into_iter().flatten() {
+            let rule = f["rule"].as_str().and_then(|n| retail_tab_rules().get(n).copied()).ok_or_else(|| bad("folder rule"))?;
+            baked.folders.push(ChallengeFolder { folder: entry(&f["folder"])?, tab: entry(&f["tab"])?, tab_rule: rule,
+                filter: f["filter"].as_str().ok_or_else(|| bad("folder filter"))?.to_owned() });
+        }
+        baked.items = serde_json::from_value(v["items"].clone()).unwrap_or_default();
         Ok(baked)
     }
 }

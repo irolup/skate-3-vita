@@ -14,7 +14,52 @@ pub fn render_basis() -> Mat4 {
     Mat4::from_cols(Vec4::X, -Vec4::Z, Vec4::Y, Vec4::W)
 }
 
+/// The codes that change every skater's pose (retail 8278E270, after the pose is made).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BodyCheats {
+    /// `miniskaters`: short bodies with big heads, hands and feet.
+    pub mini: bool,
+    /// `mcfly`: boards without trucks and wheels.
+    pub hover: bool,
+}
+
+/// The mini skaters' scales, each on top of its parent's. Retail also has `LeftNose` and `RightNose` at 1.5: the skins
+/// here have no such joints.
+const MINI: [(&str, f32); 15] = [
+    ("HIPS", 0.75),
+    ("SPINE", 2.0 / 3.0),
+    ("NECK1", 3.0),
+    ("RIGHTUPLEG", 2.0 / 3.0),
+    ("LEFTUPLEG", 2.0 / 3.0),
+    ("RIGHTFOOT", 2.0),
+    ("LEFTFOOT", 2.0),
+    ("RIGHTTOEBASE", 2.0),
+    ("LEFTTOEBASE", 2.0),
+    ("RIGHTARM", 1.2),
+    ("LEFTARM", 1.2),
+    ("RIGHTFOREARM", 1.2),
+    ("LEFTFOREARM", 1.2),
+    ("RIGHTHAND", 2.0),
+    ("LEFTHAND", 2.0),
+];
+/// How much of the hips' height is left with the short legs.
+const MINI_HIPS: f32 = 0.55;
+
+/// The mini skaters' factor on the hips' place. Retail goes from 0.55 to 1 over 15 steps of a counter in the pose
+/// record. NOT RETAIL: that counter is not in our snapshots; taken to be the bail's. In a bail the root turns away from
+/// the body (the hips end 0.8 m beside it, 0.1 m when riding), so the hips' distance from the root's up axis decides.
+fn mini_hips(at: glam::Vec3) -> f32 {
+    let beside = glam::Vec2::new(at.x, at.z).length();
+    MINI_HIPS + (1.0 - MINI_HIPS) * ((beside - 0.35) / 0.35).clamp(0.0, 1.0)
+}
+
 pub struct Binding {
+    /// The codes in effect for the skaters drawn next.
+    pub cheats: BodyCheats,
+    /// Each joint's scale under the mini skaters' code, and the trucks and the hips among the joints.
+    mini: Vec<f32>,
+    trucks: Vec<bool>,
+    hips: Option<usize>,
     /// Stock rig bone of each skin joint (skate-game `bind`: by name, ignoring case).
     bones: Vec<usize>,
     /// Parent skin joint (always earlier in the list).
@@ -34,7 +79,12 @@ impl Binding {
                     .ok_or_else(|| format!("skater skin bone {} is absent from the stock rig", joint.name))?,
             );
         }
+        let is = |j: &Joint, name: &str| j.name.eq_ignore_ascii_case(name);
         Ok(Self {
+            cheats: BodyCheats::default(),
+            mini: joints.iter().map(|j| MINI.iter().find(|(n, _)| is(j, n)).map_or(1.0, |(_, s)| *s)).collect(),
+            trucks: joints.iter().map(|j| is(j, "TRUCK_FRONT") || is(j, "TRUCK_BACK")).collect(),
+            hips: joints.iter().position(|j| is(j, "HIPS")),
             bones,
             parents: joints.iter().map(|j| j.parent.map(usize::from)).collect(),
             inverse_binds: joints.iter().map(|j| Mat4::from_cols_array(&j.inverse_bind)).collect(),
@@ -60,7 +110,17 @@ impl Binding {
                     None => global,
                 })
             };
-            let l = blend(local(a), local(b), alpha).to_matrix();
+            let mut l = blend(local(a), local(b), alpha).to_matrix();
+            if self.cheats.mini {
+                if self.hips == Some(j) {
+                    let at = l.w_axis.truncate();
+                    l.w_axis = (at * mini_hips(at)).extend(1.0);
+                }
+                l *= Mat4::from_scale(glam::Vec3::splat(self.mini[j]));
+            }
+            if self.cheats.hover && self.trucks[j] {
+                l *= Mat4::from_scale(glam::Vec3::ZERO);
+            }
             let g = match self.parents[j] {
                 Some(p) => self.globals[p] * l,
                 None => l,
@@ -134,6 +194,45 @@ mod tests {
         assert!((d - rest).abs() < 1e-4, "{d} vs {rest}");
         let (_, fov) = camera(&a, &b, 0.5);
         assert!((fov - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_mini_code_shrinks_the_chain_and_lowers_the_hips() {
+        let names: Vec<String> = ["TRAJECTORY", "HIPS", "SPINE"].map(String::from).to_vec();
+        let mut binding = Binding::new(&joints(), &names).unwrap();
+        let s = snapshot(0.0);
+        let mut palette = Vec::new();
+        binding.cheats.mini = true;
+        binding.palette(&s, &s, 0.0, &mut palette);
+        let global = |j: usize| s.root.to_matrix().inverse() * palette[j] * Mat4::from_cols_array(&joints()[j].inverse_bind).inverse();
+        let size = |m: Mat4| m.x_axis.truncate().length();
+        // The spine keeps the hips' scale: 0.75, then 0.75 x 2/3; its offset shrinks with the hips.
+        assert!((size(global(0)) - 0.75).abs() < 1e-5 && (size(global(1)) - 0.5).abs() < 1e-5);
+        assert!(global(0).w_axis.truncate().abs_diff_eq(Vec3::new(0.0, 0.55, 0.0), 1e-5));
+        assert!(global(1).w_axis.truncate().abs_diff_eq(Vec3::new(0.15, 0.55 + 0.375, 0.0), 1e-5));
+        // Lying beside the root in a bail: the body stays where it is.
+        assert_eq!(mini_hips(Vec3::new(-0.09, 0.01, -0.87)), 1.0);
+        assert_eq!(mini_hips(Vec3::new(-0.02, 0.88, -0.09)), 0.55);
+    }
+
+    #[test]
+    fn the_hoverboard_code_hides_the_trucks_and_their_wheels() {
+        let joint = |name: &str, parent| Joint { name: name.into(), parent, inverse_bind: Mat4::IDENTITY.to_cols_array() };
+        let joints = [joint("SKATEBOARD_ROOT", None), joint("TRUCK_FRONT", Some(0)), joint("LEFT_WHEELFRONT", Some(1))];
+        let names: Vec<String> = joints.iter().map(|j| j.name.clone()).collect();
+        let mut binding = Binding::new(&joints, &names).unwrap();
+        let mut s = snapshot(0.3);
+        s.bones = (0..3).map(|i| Mat4::from_translation(Vec3::new(i as f32, 0.1, 0.0))).collect();
+        let size = |m: &Mat4| m.x_axis.truncate().length();
+        let mut palette = Vec::new();
+        binding.cheats.hover = true;
+        binding.palette(&s, &s, 0.0, &mut palette);
+        assert!((size(&palette[0]) - 1.0).abs() < 1e-5, "the deck stays");
+        assert_eq!((size(&palette[1]), size(&palette[2])), (0.0, 0.0));
+        assert!(palette.iter().all(|m| m.is_finite()));
+        binding.cheats = BodyCheats::default();
+        binding.palette(&s, &s, 0.0, &mut palette);
+        assert!((size(&palette[2]) - 1.0).abs() < 1e-5, "back when it is off");
     }
 
     #[test]

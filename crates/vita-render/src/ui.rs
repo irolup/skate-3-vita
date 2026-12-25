@@ -7,8 +7,8 @@ use crate::vgl::*;
 
 pub use crate::math::{HEIGHT, WIDTH};
 
-const VERT_SRC: &CStr = cstr(concat!(include_str!("../../../shaders/ui.vert.cg"), "\0"));
-const FRAG_SRC: &CStr = cstr(concat!(include_str!("../../../shaders/ui.frag.cg"), "\0"));
+pub(crate) const VERT_SRC: &CStr = cstr(concat!(include_str!("../../../shaders/ui.vert.cg"), "\0"));
+pub(crate) const FRAG_SRC: &CStr = cstr(concat!(include_str!("../../../shaders/ui.frag.cg"), "\0"));
 
 const fn cstr(s: &str) -> &CStr {
     match CStr::from_bytes_with_nul(s.as_bytes()) {
@@ -137,6 +137,11 @@ impl Gfx {
             pen += size;
         }
         pen
+    }
+
+    /// Drops the batched UI undrawn.
+    pub fn clear(&mut self) {
+        self.verts.clear();
     }
 
     /// Draws the batched UI over whatever is on screen (no clear, no swap).

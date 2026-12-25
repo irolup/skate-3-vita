@@ -21,6 +21,34 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// skate_vita (Phase 5 C9, the race freezes): the collision window being built. The card serves one read at a time and
+/// every other reader (district tiles and textures, the audio emitters' banks, the menus) slowed a window's 15 cluster
+/// reads from 0.03 s to 2 to 3 s while a race rode through new streets, and the simulation waits for the window.
+static URGENT: AtomicU32 = AtomicU32::new(0);
+
+/// A window build in progress (dropped when it ends).
+pub struct Urgent(());
+
+pub fn urgent() -> Urgent {
+    URGENT.fetch_add(1, Ordering::Relaxed);
+    Urgent(())
+}
+
+impl Drop for Urgent {
+    fn drop(&mut self) {
+        URGENT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Before a reader that can wait reads its next piece: stays out of the way while a window is being built, for at most
+/// `max` (it goes on slowly rather than starving).
+pub fn defer_to_urgent(max: Duration) {
+    let started = Instant::now();
+    while URGENT.load(Ordering::Relaxed) > 0 && started.elapsed() < max {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A foreground read in progress (dropped when it ends).
 pub struct Foreground(());
 
@@ -80,6 +108,19 @@ pub fn take_accounts() -> Vec<(String, [u64; 4])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reader_that_can_wait_stays_out_of_a_window_build() {
+        defer_to_urgent(Duration::from_millis(500));
+        let guard = urgent();
+        let started = Instant::now();
+        defer_to_urgent(Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100), "returned during a window build");
+        drop(guard);
+        let started = Instant::now();
+        defer_to_urgent(Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
 
     #[test]
     fn a_background_check_waits_for_a_foreground_read_and_then_goes() {

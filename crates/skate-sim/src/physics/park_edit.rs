@@ -54,7 +54,7 @@ pub(crate) struct ParkPieces {
     /// The rows of the pieces edited so far, as the layout made them (a reset puts them back bit for bit).
     originals: BTreeMap<u32, Vec<WorldTriangle>>,
     /// Railed pieces: their template's rails and the layout's placement.
-    rails: BTreeMap<u32, (Vec<PropRail>, Affine)>,
+    pub(crate) rails: BTreeMap<u32, (Vec<PropRail>, Affine)>,
     /// Every piece: its template (catalogue item) and the layout's placement, in layout order.
     pub(crate) layout: Vec<(u32, String, Affine)>,
     /// The layout's name (the map's mark).
@@ -117,6 +117,28 @@ impl GamePhysics {
         self.park.as_ref().map(|p| p.ids().collect()).unwrap_or_default()
     }
 
+    /// Whether layout piece `id` has collision of its own in the static world (not one the fuser leaves out).
+    pub(crate) fn park_piece_solid(&self, id: u32) -> bool {
+        self.park.as_ref().is_some_and(|p| p.ranges.contains_key(&id))
+    }
+
+    /// Takes a layout piece's rows out of the static world and leaves its rails where they are: its cover (its whole
+    /// shape, `dropped.rs` `cover_moved_piece`) stands for them, welded to the pieces placed against it.
+    pub(crate) fn hide_park_rows(&mut self, id: u32) -> Result<(), String> {
+        let Some(park) = self.park.as_mut() else { return Err("no park layout in this world".into()) };
+        let Some(range) = park.ranges.get(&id).cloned() else { return Ok(()) };
+        let original = park.originals.entry(id).or_insert_with(|| self.world.triangles()[range.clone()].to_vec());
+        let away = |v: Vector3| Vector3::new(v.x + HELD_PARK.x, v.y + HELD_PARK.y, v.z + HELD_PARK.z);
+        let rows: Vec<WorldTriangle> = original
+            .iter()
+            .map(|t| {
+                let f = &t.triangle.feature;
+                WorldTriangle::from_vertices(t.triangle.vertices.map(away), t.material, t.tag, f.flags, f.edge_cosines, t.triangle.fatness).unwrap_or(*t)
+            })
+            .collect();
+        self.world.replace_triangles(range, &rows).map_err(str::to_owned)
+    }
+
     /// Poses one layout piece's collision and rails. The world must not be shared (between ticks, as prop streaming
     /// changes it); the rails are changed only while no NPC worker shares them.
     pub(crate) fn pose_park_piece(&mut self, id: u32, pose: PiecePose) -> Result<(), String> {
@@ -147,12 +169,10 @@ impl GamePhysics {
         }
         if let Some((rails, placement)) = park.rails.get(&id) {
             let segments = crate::park_layout::pose_rails(id, &compose(placement, &delta), rails);
-            match std::sync::Arc::get_mut(&mut self.grind_world) {
-                Some(provider) => {
-                    provider.repose_piece(id, &segments)?;
-                }
-                None => tracing::warn!("SKATE_PARK_EDIT: rails of piece {id} shared by a worker; not moved"),
-            }
+            // The provider is shared (every skater's trajectory and the NPC workers hold it): copied on the first edit
+            // of a tick, the trajectories follow it (`follow_grind_world`) and the workers take it at their next sync.
+            // Before, a shared provider left the piece's rails where they were: invisible rails in a laid park.
+            std::sync::Arc::make_mut(&mut self.grind_world).repose_piece(id, &segments)?;
         }
         Ok(())
     }

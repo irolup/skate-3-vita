@@ -29,11 +29,13 @@ pub struct Slot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageSlots {
     pub slots: Vec<Slot>,
+    /// The running team challenge's two logo textures (team 0, every other team; empty: none).
+    pub team_logos: [String; 2],
 }
 
 impl Default for ImageSlots {
     fn default() -> Self {
-        Self { slots: vec![Slot::default(); SLOTS] }
+        Self { slots: vec![Slot::default(); SLOTS], team_logos: Default::default() }
     }
 }
 
@@ -68,8 +70,18 @@ impl ImageSlots {
                     self.slots[i].lock = false;
                 }
             }
-            // 825A59B8: a resident texture by name; no file is requested.
-            "LoadAssetByName" => {
+            // 825A59B8: a resident texture by name; no file is requested. LoadTeamLogo / LoadAsset with a name (the team logos'
+            // asset names) resolve the same way.
+            // 825A5B20 LoadTeamLogo(team, slot): below 0 loads nothing, else that team's logo (b1098).
+            "LoadTeamLogo" if matches!(args.first(), Some(Value::Number(_))) => {
+                let team = args.first().map_or(-1, to_integer);
+                let logo = (team >= 0).then(|| &self.team_logos[usize::from(team >= 1)]).filter(|l| !l.is_empty());
+                if let (Some(name), Some(i)) = (logo, index(1)) {
+                    self.slots[i].image = Some(format!("{ASSET_TEXTURE_PREFIX}{name}"));
+                    self.slots[i].lock = false;
+                }
+            }
+            "LoadAssetByName" | "LoadTeamLogo" | "LoadAsset" => {
                 if let (Some(name), Some(i)) = (text(0), index(1)) {
                     self.slots[i].image = Some(format!("{ASSET_TEXTURE_PREFIX}{name}"));
                     self.slots[i].lock = false;
@@ -122,6 +134,15 @@ mod tests {
 
     fn n(v: f64) -> Value {
         Value::Number(v)
+    }
+
+    #[test]
+    fn team_logos_load_by_team_index() {
+        let mut s = ImageSlots { team_logos: ["red".into(), "blue".into()], ..Default::default() };
+        s.call("Game", "ImageRenderer_LoadTeamLogo", &[n(1.0), n(3.0)]);
+        s.call("Game", "ImageRenderer_LoadTeamLogo", &[n(-1.0), n(4.0)]);
+        assert_eq!(s.slots[3].image, Some(format!("{ASSET_TEXTURE_PREFIX}blue")));
+        assert_eq!(s.slots[4].image, None, "a team below 0 loads nothing");
     }
 
     #[test]

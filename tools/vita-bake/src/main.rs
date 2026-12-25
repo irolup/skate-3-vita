@@ -7,23 +7,38 @@
 //!        vita-bake skater GLB OUT_DIR      skater.pak: the skinned skater and board
 //!        vita-bake sim ASSETS OUT_DIR      sim.pak + anim.pak: the simulation data
 //!        vita-bake audio EXPORT OUT_DIR    sound.pak: the board sounds (EXPORT: the reference audio exporter's audio/ folder)
+//!        vita-bake billboards INSTALL TEAMBRAND_DIR   the districts' career photo billboards (`<Map>.teambrand` from upstream team_brand.py) into assets/private/billboards.json, for vita-bake career
+//!        vita-bake speech ASSETS OUT_DIR   speech.pak: the challenges' speech lines, the leaders' and pros' voices and the contests' announcer (optional, about 30 MB; needs tools/prepare_cast_speech.py first)
+//!        vita-bake nis ASSETS OUT_DIR      nis.pak: the career's scenes, their audio and the skaters' models (optional, about 115 MB; needs the customiser setup, the audio tools/post_audio.py)
+//!        vita-bake music DISC_MUSIC VGMSTREAM OUT_DIR   music.pak: the soundtrack (optional, about 310 MB; DISC_MUSIC is the disc's data/audio/music; needs ffmpeg)
+//!        vita-bake music-live DISC_MUSIC VGMSTREAM ASSETS OUT_DIR   music_live.pak: zone, DJ and race music (optional, about 370 MB)
 //!        vita-bake ambience EXPORT OUT_DIR ambience.pak: the 22 zone beds (137 MB, streamed from the card)
 //!        vita-bake ui ASSETS OUT_DIR [SCREENS]   ui.pak: the original HUD movie, the session marker panel and
 //!                                          (with SCREENS, tools/prepare_ui_screen.py's folder) the linked screens
+//!        vita-bake movie IN.vp6 OUT.skm2 [WxH] [refs] [bitrate] [LANG]   a disc movie as the Vita's .skm2 (H.264 + stereo ADPCM; needs ffmpeg)
 //!        vita-bake district-stats INSTALL [NAME…]   what whole districts cost
-//!        vita-bake maps INSTALL OUT_DIR [NAME…]   map_<name>.pak for the 7 parks (or NAMEs)
+//!        vita-bake maps INSTALL OUT_DIR [NAME…]   map_<name>.pak for the 7 parks and the DLC's (or NAMEs)
+//!        vita-bake water INSTALL OUT_DIR   water.pak: every world's water surfaces (optional, under 1 MB)
 //!        vita-bake cas INSTALL OUT_DIR     cas.pak: the character customisation parts (upstream's customiser setup)
 mod audio;
+mod billboards;
+mod career;
 mod cas;
 mod catalog;
 mod district;
 mod living;
 mod map;
+mod movie;
+mod music;
+mod music_live;
+mod nis;
 mod park_layout;
+mod scene_ground;
 mod sim;
 mod textures;
 mod tiles;
 mod ui;
+mod water;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -46,13 +61,19 @@ fn main() -> ExitCode {
         ["skater", glb, out] => bake_skater(Path::new(glb), Path::new(out)),
         ["sim", assets, out] => sim::bake(Path::new(assets), Path::new(out)),
         ["audio", export, out] => audio::bake(Path::new(export), Path::new(out)),
+        ["speech", assets, out] => audio::bake_speech(Path::new(assets), Path::new(out)),
         ["ambience", export, out] => audio::bake_ambience(Path::new(export), Path::new(out)),
+        ["movie", rest @ ..] => movie::bake(rest),
+        ["movies", assets, out] => movie::bake_set(assets, out),
+        ["nis", assets, out] => nis::bake(Path::new(assets), Path::new(out)),
+        ["music", dir, vgmstream, out] => music::bake(Path::new(dir), Path::new(vgmstream), Path::new(out)),
+        ["music-live", dir, vgmstream, assets, out] => music_live::bake(Path::new(dir), Path::new(vgmstream), Path::new(assets), Path::new(out)),
         ["trickguide", install, out] => map::bake_trick_guide(Path::new(install), Path::new(out)),
         ["ui", assets, out] => ui::bake(Path::new(assets), Path::new(out), None),
         ["ui", assets, out, screens] => ui::bake(Path::new(assets), Path::new(out), Some(Path::new(screens))),
         ["maps", install, out, names @ ..] => {
             let names: Vec<String> = if names.is_empty() {
-                map::PARKS.iter().map(|s| s.to_string()).collect()
+                map::with_dlc(Path::new(install), &map::PARKS, &map::DLC_PARKS)
             } else {
                 names.iter().map(|s| s.to_string()).collect()
             };
@@ -68,12 +89,13 @@ fn main() -> ExitCode {
         }
         ["district", install, out, names @ ..] => {
             let names: Vec<String> = if names.is_empty() {
-                map::DISTRICTS.iter().map(|s| s.to_string()).collect()
+                map::with_dlc(Path::new(install), &map::DISTRICTS, &map::DLC_DISTRICTS)
             } else {
                 names.iter().map(|s| s.to_string()).collect()
             };
             map::bake_district(Path::new(install), Path::new(out), &names)
         }
+        ["billboards", install, teambrand] => billboards::bake(Path::new(install), Path::new(teambrand)),
         ["district-tiles", install, name] => {
             let install = Path::new(install);
             skate_data::skate_map::SkateMap::load(&install.join("maps").join(format!("{name}.skate")))
@@ -105,6 +127,8 @@ fn main() -> ExitCode {
             Ok(())
         }),
         ["living", install, out] => living::bake(Path::new(install), Path::new(out)),
+        ["water", install, out] => water::bake(Path::new(install), Path::new(out)),
+        ["career", install, out] => career::bake(Path::new(install), Path::new(out)),
         ["district-stats", install, names @ ..] => {
             let names: Vec<String> = if names.is_empty() {
                 ["Industrial", "University", "DownTown"].map(String::from).to_vec()
@@ -113,7 +137,7 @@ fn main() -> ExitCode {
             };
             district::stats(Path::new(install), &names)
         }
-        _ => Err("usage: vita-bake all INSTALL OUT_DIR | skater GLB OUT_DIR | sim ASSETS OUT_DIR | ui ASSETS OUT_DIR [SCREENS] | maps INSTALL OUT_DIR [NAME…] | district-stats INSTALL [NAME…] | district-sim INSTALL OUT_DIR [NAME…] | district INSTALL OUT_DIR [NAME…] | catalog INSTALL OUT_DIR | cas INSTALL OUT_DIR | map-stats PACK…".into()),
+        _ => Err("usage: vita-bake all INSTALL OUT_DIR | skater GLB OUT_DIR | sim ASSETS OUT_DIR | ui ASSETS OUT_DIR [SCREENS] | maps INSTALL OUT_DIR [NAME…] | district-stats INSTALL [NAME…] | district-sim INSTALL OUT_DIR [NAME…] | district INSTALL OUT_DIR [NAME…] | catalog INSTALL OUT_DIR | cas INSTALL OUT_DIR | career INSTALL OUT_DIR | water INSTALL OUT_DIR | map-stats PACK…".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

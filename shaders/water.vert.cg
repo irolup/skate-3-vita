@@ -1,0 +1,25 @@
+// skate vita water: the retail water's look without its reflection pass. The two ripple scrolls, the angle to the eye
+// and the fog are per vertex (the surfaces are cut to a grid by `vita-bake water`).
+uniform float4x4 viewproj;
+uniform float3 eye;
+uniform float2 fog;        // start, end distance in metres
+uniform float2 gradeDepth; // the grade's near distance and 1 / (far - near)
+uniform float4 scales;     // the two ripple layers' uv scales
+uniform float4 scroll;     // the two ripple layers' uv offsets at this time
+uniform float opacity;     // looking straight down
+
+void main(
+	float3 aPosition,
+	float2 aUv,
+	float4 out vUv : TEXCOORD0,    // both layers' uv
+	float4 out vTerms : TEXCOORD1, // fog, grade weight, reflection, opacity
+	float4 out gl_Position : POSITION
+) {
+	gl_Position = mul(float4(aPosition, 1.0f), viewproj);
+	float3 ray = eye - aPosition;
+	float range = max(length(ray), 0.01f);
+	float down = saturate(1.0f - abs(ray.y) / range);
+	float reflection = 0.06f + 0.94f * down * down * down;
+	vUv = float4(aUv * scales.xy, aUv * scales.zw) + scroll;
+	vTerms = float4(saturate((fog.y - range) / (fog.y - fog.x)), saturate((gl_Position.w - gradeDepth.x) * gradeDepth.y), reflection, lerp(opacity, 1.0f, reflection));
+}

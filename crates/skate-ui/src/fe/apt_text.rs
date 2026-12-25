@@ -60,22 +60,17 @@ pub struct SharedText {
 
 impl SharedText {
     pub fn from_json(json: &serde_json::Value) -> Result<Self, String> {
-        let language = Arc::new(serde_json::from_value(json["language"].clone()).map_err(|e| e.to_string())?);
-        let mut fonts_json = serde_json::Map::new();
-        for key in ["fonts", "font_mappings", "font_pairs", "fallback_font"] {
-            if let Some(v) = json.get(key) {
-                fonts_json.insert(key.to_owned(), v.clone());
-            }
-        }
-        let fonts_json = serde_json::Value::Object(fonts_json);
+        let language = Arc::new(BTreeMap::deserialize(&json["language"]).map_err(|e| e.to_string())?);
+        // skate_vita (memory): read in place, not from a copy of the fonts' tree.
+        let fonts_json = json;
         let mut by_name = BTreeMap::new();
         let mut failed = BTreeMap::new();
         let mut named = BTreeMap::new();
         if let Some(fonts) = fonts_json["fonts"].as_object() {
             for name in fonts.keys() {
-                match native_font(&fonts_json, name) {
+                match native_font(fonts_json, name) {
                     Ok(mut font) => {
-                        font.foreground = foreground(&fonts_json, name)?;
+                        font.foreground = foreground(fonts_json, name)?;
                         by_name.insert(name.clone(), font);
                     }
                     Err(e) => {
@@ -85,8 +80,8 @@ impl SharedText {
                 if fonts_json["font_mappings"][name].is_null() {
                     continue;
                 }
-                let mut font = native_font(&fonts_json, name)?;
-                font.foreground = foreground(&fonts_json, name)?;
+                let mut font = native_font(fonts_json, name)?;
+                font.foreground = foreground(fonts_json, name)?;
                 named.insert(name.to_lowercase(), font);
             }
         }
@@ -94,8 +89,55 @@ impl SharedText {
         let fallback = fonts_json["fallback_font"].as_str().map(str::to_lowercase).or_else(|| named.keys().next().cloned());
         let fonts = fonts_json["fonts"].as_object();
         let probe = (0..).map(|i| format!("\u{0}absent{i}")).find(|n| !fonts.is_some_and(|f| f.contains_key(n))).unwrap_or_default();
-        let absent = native_font(&fonts_json, &probe).err().unwrap_or_default();
+        let absent = native_font(fonts_json, &probe).err().unwrap_or_default();
         Ok(Self { language, by_name, failed, absent, named: Arc::new(named), fallback })
+    }
+
+    /// skate_vita (Phase 5 C6, memory): a shared text with an existing language table (the front end's: the same
+    /// 13,607 strings) and no fonts yet; [`Self::extend_fonts`] adds each movie's.
+    pub fn with_language(language: Arc<BTreeMap<String, String>>) -> Self {
+        Self { language, by_name: BTreeMap::new(), failed: BTreeMap::new(), absent: String::new(), named: Arc::new(BTreeMap::new()), fallback: None }
+    }
+
+    /// skate_vita (Phase 5 C6, memory): adds the fonts another movie's JSON lists that the set does not have yet. The
+    /// HUD movies each list only the fonts they use (76 to 152 KB) and carry the same language table (1 MB, 2 MB of
+    /// heap each when every movie builds its own); one `SharedText` built from the first and extended by the others
+    /// serves them all. A font already there keeps its first definition.
+    pub fn extend_fonts(&mut self, json: &serde_json::Value) -> Result<(), String> {
+        // skate_vita (memory): read in place, not from a copy of the fonts' tree.
+        let fonts_json = json;
+        let Some(fonts) = fonts_json["fonts"].as_object() else { return Ok(()) };
+        if self.absent.is_empty() {
+            // What `native_font` answers for a name the data lacks (as `from_json` probes it).
+            let probe = (0..).map(|i| format!("\u{0}absent{i}")).find(|n| !fonts.contains_key(n)).unwrap_or_default();
+            self.absent = native_font(fonts_json, &probe).err().unwrap_or_default();
+        }
+        let mut named = (*self.named).clone();
+        for name in fonts.keys() {
+            if self.by_name.contains_key(name) || self.failed.contains_key(name) {
+                continue;
+            }
+            match native_font(fonts_json, name) {
+                Ok(mut font) => {
+                    font.foreground = foreground(fonts_json, name)?;
+                    self.by_name.insert(name.clone(), font);
+                }
+                Err(e) => {
+                    self.failed.insert(name.clone(), e);
+                }
+            }
+            if fonts_json["font_mappings"][name].is_null() {
+                continue;
+            }
+            let mut font = native_font(fonts_json, name)?;
+            font.foreground = foreground(fonts_json, name)?;
+            named.entry(name.to_lowercase()).or_insert(font);
+        }
+        if self.fallback.is_none() {
+            self.fallback = fonts_json["fallback_font"].as_str().map(str::to_lowercase).or_else(|| named.keys().next().cloned());
+        }
+        self.named = Arc::new(named);
+        Ok(())
     }
 
     /// The font a font character named `name` gets (`native_font` + `foreground`, as `TextAssets::load`).
@@ -143,7 +185,7 @@ fn native_font(json: &serde_json::Value, name: &str) -> Result<Font, String> {
     let asset = &json["fonts"][name];
     let d = &asset["definition"];
     let glyphs: Vec<Glyph> =
-        serde_json::from_value(d["glyphs"].clone()).map_err(|e| e.to_string())?;
+        Vec::deserialize(&d["glyphs"]).map_err(|e| e.to_string())?;
     let layout = &json["font_mappings"][name]["native_layout"];
     let f = |key: &str| {
         layout[key]
@@ -282,6 +324,19 @@ impl Font {
             .filter_map(|c| self.glyph(c))
             .fold(0.0, |x, g| g.x_advance.mul_add(self.scale[0] * height, x))
     }
+    /// [`Self::width`] with an inline button tag (`<B:name>`, drawn as a square of the font height) measured as its
+    /// picture, not its letters; a tag still open at the end counts as one.
+    fn tagged_width(&self, text: &str, height: f32) -> f32 {
+        let (mut total, mut rest) = (0.0, text);
+        while let Some(start) = rest.find("<B:") {
+            total += self.width(&rest[..start], height) + height;
+            match rest[start..].find('>') {
+                Some(len) => rest = &rest[start + len + 1..],
+                None => return total,
+            }
+        }
+        total + self.width(rest, height)
+    }
     /// The distance between wrapped lines (82CA2118: vfunc +72 x font+364 x height).
     pub fn line_advance(&self, height: f32) -> f32 {
         self.line_height * self.scale[1] * self.line_spacing * height
@@ -299,7 +354,7 @@ impl Font {
                 candidate = i;
             }
             let measured: String = chars[start..=i].iter().collect();
-            if forced || (self.width(&measured, height) > width && candidate != 0 && candidate >= start) {
+            if forced || (self.tagged_width(&measured, height) > width && candidate != 0 && candidate >= start) {
                 lines.push(chars[start..candidate].iter().collect());
                 start = candidate + 1;
                 i = start;

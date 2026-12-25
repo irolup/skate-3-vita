@@ -98,7 +98,12 @@ fn verify(assets: &Path, sim: &[File]) -> Result<(), String> {
         }
         entries
     };
-    let (a, b) = (without_pairs(json.entries()), binary.entries().to_vec());
+    let (mut a, b) = (without_pairs(json.entries()), binary.entries().to_vec());
+    // The loader adds the DLC packages' rows after the disc's; sim.pak holds the disc's (what the simulation reads).
+    if a.len() > b.len() && assets.join("private/stock/dlc").is_dir() {
+        println!("  {} DLC rows left out", a.len() - b.len());
+        a.truncate(b.len());
+    }
     if a.len() != b.len() {
         return Err(format!("binary collections differ from the JSON: {} entries, {} in the JSON", b.len(), a.len()));
     }
@@ -107,6 +112,7 @@ fn verify(assets: &Path, sim: &[File]) -> Result<(), String> {
         let around = |s: &str| s.get(at.saturating_sub(80)..(at + 120).min(s.len())).unwrap_or_default().to_owned();
         return Err(format!("binary collections differ from the JSON: JSON ...{}... binary ...{}...", around(&x), around(&y)));
     }
+    let b_len = b.len();
     // Every skeleton in the file, through the loader (which selects one by name).
     let names: Vec<String> = serde_names(&std::fs::read(assets.join(SKELETONS)).map_err(|e| e.to_string())?)?;
     let sha = serde_sha(&std::fs::read(assets.join(SKELETONS)).map_err(|e| e.to_string())?)?;
@@ -121,7 +127,7 @@ fn verify(assets: &Path, sim: &[File]) -> Result<(), String> {
     if format!("{a:?}") != format!("{b:?}") {
         return Err("binary game manifest differs from the JSON".into());
     }
-    println!("  verified: {} collections, {} physics skeletons, manifest identical to the JSON", json.entries().len(), names.len());
+    println!("  verified: {} collections, {} physics skeletons, manifest identical to the JSON", b_len, names.len());
     vfs::unmount_all();
     Ok(())
 }

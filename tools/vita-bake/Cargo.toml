@@ -20,3 +20,6 @@ skate-audio = { path = "../../crates/skate-audio" }
 serde_json = "1"
 texpresso = "2"
 meshopt = "0.6"
+
+[dev-dependencies]
+glam = "0.30.10"

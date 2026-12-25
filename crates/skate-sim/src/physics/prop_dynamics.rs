@@ -540,6 +540,10 @@ pub(crate) struct PropBody {
     upright_timer: Option<f32>,
     /// skate_vita: the body was set down on the floor below it ([`PropDynamics::seat`]).
     seated: bool,
+    /// Steps until the next try to seat it (no ground under it yet: not streamed in).
+    seat_wait: u8,
+    /// How much of the box's bottom stands in the ground at the placed pose ([`PropDynamics::seat`]), cut off the box.
+    buried: f32,
     /// Better Water: opacity while it sinks in water too deep to see the bottom (1 = shown, 0 = gone and asleep).
     water_fade: f32,
     /// Created mid-game ([`PropDynamics::spawn_body`]), not placed by the map:
@@ -717,6 +721,8 @@ pub(crate) struct DmoType {
     pub priority: Option<u32>,
     /// The prop audio records ([`dmo_type_audio`]); `None` = silent.
     pub audio: Option<PropAudioType>,
+    /// Its EEntityType ([`dmo_type_entity`]); `None` = none (retail -1).
+    pub entity: Option<u32>,
 }
 
 /// One DMO type's prop audio (the owner writer 824B5558's reads of the characteristics record).
@@ -971,6 +977,16 @@ fn moving_type(collections: &skate_data::collections::Collections, key: u64) -> 
 pub(crate) const DMO_PRIORITY_CLASS: &str = "livingworld_dynamicobject_priority";
 const DMO_PRIORITY_VALUE: &str = "Hash_52BD74D46C494CB7";
 
+/// The type's EEntityType (`82DA6F58`: the characteristics' `scoring_entities` RefSpec at +0x60, that row's field
+/// 8B670C504A363A7C; -1 is none).
+pub(crate) fn dmo_type_entity(collections: &skate_data::collections::Collections, record: &str) -> Option<u32> {
+    // RefSpec: class key, collection key, runtime pointer. The stock vault keeps this class by its number.
+    let w = collections.words::<6>(DMO_TYPE_CLASS, record, "Hash_E356ED00ABF1D7F0").ok()?;
+    let (class, row) = (format!("Hash_{:08X}{:08X}", w[0], w[1]), format!("Hash_{:08X}{:08X}", w[2], w[3]));
+    let kind = collections.words::<1>(&class, &row, "Hash_8B670C504A363A7C").ok()?[0];
+    (kind != u32::MAX).then_some(kind)
+}
+
 /// A DMO type's priority [data]: the characteristics record's `Priority` RefSpec (key hash in its first 8 bytes)
 /// -> the `livingworld_dynamicobject_priority` record's value (`neverkeep` 0, `lowpriority` 1, `default` 100,
 /// `mediumpriority` 200, `highpriority` 450, `keepalways` 0xFFFFFFFF = `None`).
@@ -1146,6 +1162,9 @@ pub(crate) struct PropDynamics {
     /// Grind rails per template id, template space (`native-props/<map>.json` `grind_splines`); looked up by
     /// template at query time, so runtime copies of a template carry them too.
     grind_rails: std::collections::BTreeMap<String, std::sync::Arc<[crate::grind_world::props::PropRail]>>,
+    /// skate_vita (Object Dropper): the placed terrain pieces' rows of the prop layer: ground for the props, as the
+    /// static world is ([`Self::set_placed_rows`]).
+    placed_rows: std::sync::Arc<[std::ops::Range<usize>]>,
     /// The prop the local skater grinds now (`set_grinded`): the skater's volumes do not push it.
     grinded: Option<u32>,
     /// skate_vita (performance): the bodies with grind rails, in id order (the order of
@@ -1414,6 +1433,13 @@ const SUPPORT_NORMAL_Y: f32 = 0.7071;
 /// skate_vita: the largest gap between a prop and the floor [`PropDynamics::seat`] closes.
 const SEAT_REACH: f32 = 0.06;
 
+/// skate_vita: the deepest part of a prop's collision box taken as buried by design ([`PropDynamics::seat`]): the large
+/// quarter pipe's collision goes 13.5 cm below its base, the medium wedge's 10.8 cm.
+const BURIED_REACH: f32 = 0.15;
+
+/// Steps between two tries to seat a prop with no ground under it.
+const SEAT_RETRY: u8 = 30;
+
 impl PropDynamics {
     /// One box body per collision-layer instance, asleep at its authored pose.
     /// Placement rows are the world images of the local axes; their lengths
@@ -1469,6 +1495,7 @@ impl PropDynamics {
             move_rules: MoveCommandRules::default(),
             next_runtime_id: RUNTIME_PROP_ID_BASE,
             grind_rails: std::collections::BTreeMap::new(),
+            placed_rows: std::sync::Arc::new([]),
             grinded: None,
             rail_bodies: Vec::new(),
             live_rail_bodies: Vec::new(),
@@ -1867,6 +1894,8 @@ impl PropDynamics {
             dormant: false,
             runtime: false,
             seated: false,
+            seat_wait: 0,
+            buried: 0.0,
             physics: authored,
         })
     }
@@ -1986,6 +2015,18 @@ impl PropDynamics {
             self.grab_generation = self.grab_generation.wrapping_add(1);
         }
         count
+    }
+
+    /// One body's authored grab splines (a runtime prop's, from its catalogue item); with none, generated ones when
+    /// Better Object Mover is on, as [`Self::set_grab_splines`]. False for an unknown id.
+    pub(crate) fn set_body_grab_splines(&mut self, id: u32, splines: Vec<crate::living_world::vehicles::CarGrabSpline>) -> bool {
+        let better = self.better_object_mover;
+        let Some(body) = self.by_id.get(&id).copied().and_then(|i| self.bodies.get_mut(i)) else { return false };
+        body.authored_grab = !splines.is_empty();
+        body.grab_splines = if body.authored_grab { splines } else if better { generated_grab_splines(body) } else { Vec::new() };
+        body.rebuild_grab_geometry();
+        self.grab_generation = self.grab_generation.wrapping_add(1);
+        true
     }
 
     pub(crate) fn better_object_mover(&self) -> bool {
@@ -2216,8 +2257,17 @@ impl PropDynamics {
         body.local_center = center;
         body.half_extents = Vector3::new(half.x.abs(), half.y.abs(), half.z.abs());
         body.rates.position = add(origin, mul_basis(body.rates.basis, center));
+        Self::cut_buried(body);
         body.tuning = tuning;
         body.stuck_ticks = 0;
+    }
+
+    /// Takes the buried part off the bottom of the contact box; the origin (and the drawn pose) stays.
+    fn cut_buried(body: &mut PropBody) {
+        let cut = body.buried.min(body.half_extents.y);
+        body.half_extents.y -= cut * 0.5;
+        body.local_center.y += cut * 0.5;
+        body.rates.position = add(body.rates.position, scale(mul_basis(body.rates.basis, Vector3::new(0.0, 1.0, 0.0)), cut * 0.5));
     }
 
     /// Restore the shipped defaults (mod disable).
@@ -2291,6 +2341,24 @@ impl PropDynamics {
             .collect();
         out.sort_by_key(|b| b.0);
         out
+    }
+
+    /// The objects with an EEntityType whose box the segment straight down from `point` meets below it
+    /// (`challenges::contextual`), added to `out` as (body, type).
+    pub(crate) fn types_below(&self, point: [f32; 3], out: &mut Vec<(u32, u32)>) {
+        for b in self.live.iter().map(|&i| &self.bodies[i]) {
+            let Some(entity) = b.type_data.as_ref().and_then(|t| t.entity) else { continue };
+            let (at, h) = (b.rates.position, b.half_extents);
+            let (dx, dz, reach) = (point[0] - at.x, point[2] - at.z, h.x + h.y + h.z);
+            if dx.abs() < reach && dz.abs() < reach && crate::challenges::contextual::below(point, at, &b.rates.basis, h) && !out.contains(&(b.id, entity)) {
+                out.push((b.id, entity));
+            }
+        }
+    }
+
+    /// A body's EEntityType.
+    pub(crate) fn entity_of(&self, id: u32) -> Option<u32> {
+        self.bodies.get(*self.by_id.get(&id)?)?.type_data.as_ref()?.entity
     }
 
     /// [`Self::obstacle_boxes`] of the awake bodies moving at `min_speed` m/s or more (the peds' object flee reads only
@@ -2809,6 +2877,10 @@ impl PropDynamics {
         body.rates.cool_down = cool_down;
         body.asleep = true;
         body.water_fade = 1.0;
+        // A dropped one is placed where it is set down ([`Self::placed_overlap`]).
+        if body.runtime {
+            (body.spawn_origin, body.spawn_basis) = (origin, basis);
+        }
         Some(body.instance)
     }
 
@@ -3076,7 +3148,7 @@ impl PropDynamics {
         let rows_scope = skate_core::profile::scope("z_sp_rows");
         // skate_vita (performance): no awake body reads the rows, so none are solved (upstream packed and
         // iterated a reaction slot per body anyway).
-        let rows = (solver.row_solver && !awake.is_empty()).then(|| self.row_corrections(world, &awake, solver.iterations));
+        let rows = (solver.row_solver && !awake.is_empty()).then(|| self.row_corrections(world, layer.world(), &awake, solver.iterations));
         drop(rows_scope);
         let _integrate = skate_core::profile::scope("z_sp_integrate_rebake");
         if !awake.is_empty() {
@@ -3092,7 +3164,7 @@ impl PropDynamics {
             // the floor holds it.
             let corrections = match &rows {
                 Some(rows) => rows[index],
-                None => self.contact_corrections(index, world),
+                None => self.contact_corrections(index, world, layer.world()),
             };
             // A commanded (or held) body never snaps to rest or sleeps.
             // Sleep: retail clears the sleep counter on every command
@@ -3157,6 +3229,21 @@ impl PropDynamics {
         self.tick += 1;
     }
 
+    /// See `placed_rows` (the field).
+    pub(crate) fn set_placed_rows(&mut self, rows: Vec<std::ops::Range<usize>>) {
+        self.placed_rows = rows.into();
+    }
+
+    /// Wakes the resting props that meet `bounds` (the piece they stand on goes).
+    pub(crate) fn wake_in(&mut self, bounds: skate_core::physics::board_world::query_metadata::Bounds) {
+        for k in 0..self.live.len() {
+            let index = self.live[k];
+            if self.bodies[index].asleep && self.bodies[index].bounds().overlaps(bounds) {
+                self.bodies[index].wake();
+            }
+        }
+    }
+
     /// skate_vita: every streamed-in body (the held one aside) gets its collision slot
     /// (`PropCollisionLayer`: a map prop has triangles only while streamed in) and, once, its
     /// seat on the floor ([`Self::seat`]), in one batched rebake. Runs before each step and when a
@@ -3168,7 +3255,7 @@ impl PropDynamics {
             if self.is_held(index) {
                 continue;
             }
-            let seated = !self.bodies[index].seated && self.bodies[index].asleep && self.seat(world, index);
+            let seated = !self.bodies[index].seated && self.bodies[index].asleep && self.seat(world, layer.world(), index);
             let body = &mut self.bodies[index];
             if seated || !layer.has_slot(body.instance) {
                 let pose = (body.origin(), body.rates.basis);
@@ -3190,23 +3277,57 @@ impl PropDynamics {
     /// solver's own rest (a woken prop settles) is on the floor. The floor is probed under the
     /// box bottom's centre and corners; a gap up to [`SEAT_REACH`] is closed (the nearest hit)
     /// and the seated pose becomes the spawn pose (streaming in and resets return to it).
-    /// Returns whether the body moved (its collision is rebaked by the caller).
-    fn seat(&mut self, world: &BoardWorld, index: usize) -> bool {
+    ///
+    /// A box bottom in the ground instead (up to [`BURIED_REACH`]) is the part of the collision the designers sank: the
+    /// ramps and quarter pipes stand on their origin plane with skirts and toe plates below it. It rests like that, so
+    /// that part is cut off the box; left on, the first touch pushed the whole ramp up by it (Count the Cargo's wedge
+    /// 11 cm, a large quarter pipe 14 cm) and its lip stood in the air before the wheels.
+    ///
+    /// No ground at all under it: not streamed in yet (a challenge's objects are placed far from the player), tried again
+    /// later. Returns whether the body moved (its collision is rebaked by the caller).
+    fn seat(&mut self, world: &BoardWorld, layer: &BoardWorld, index: usize) -> bool {
+        let rows = std::sync::Arc::clone(&self.placed_rows);
+        let placed = (!rows.is_empty()).then_some(crate::camera::world_query::PlacedGround { world: layer, rows: &rows });
         let body = &mut self.bodies[index];
-        body.seated = true;
         let basis = body.rates.basis;
         if basis.columns[1][1] < 0.99 {
+            body.seated = true;
+            return false;
+        }
+        if body.seat_wait > 0 {
+            body.seat_wait -= 1;
             return false;
         }
         let h = body.half_extents;
-        let mut drop = f32::MAX;
+        let deepest = BURIED_REACH.min(h.y);
+        let (mut drop, mut buried, mut ground) = (f32::MAX, 0.0f32, false);
         for (x, z) in [(0.0, 0.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             let w = add(body.rates.position, mul_basis(basis, Vector3::new(x * h.x, -h.y, z * h.z)));
-            let start = Vector3::new(w.x, w.y + 0.005, w.z);
+            let start = Vector3::new(w.x, w.y + deepest, w.z);
             let end = Vector3::new(w.x, w.y - SEAT_REACH, w.z);
-            if let Ok(Some(hit)) = world.query_thin_line(start, end) {
-                drop = drop.min(w.y - hit.geometry.position.y);
+            let map = world.query_thin_line(start, end).ok().flatten().map(|hit| hit.geometry.position.y);
+            let lanes = |v: Vector3| [v.x, v.y, v.z, 0.0];
+            let piece = placed.and_then(|p| p.line(lanes(start), lanes(end), 0.0)).map(|hit| hit.position[1]);
+            if let Some(height) = map.into_iter().chain(piece).reduce(f32::max) {
+                let gap = w.y - height;
+                ground = true;
+                drop = drop.min(gap);
+                buried = buried.max(-gap);
             }
+        }
+        body.seated = ground;
+        if body.runtime {
+            (body.spawn_origin, body.spawn_basis) = (body.origin(), basis);
+        }
+        if !ground {
+            body.seat_wait = SEAT_RETRY;
+            return false;
+        }
+        if buried > 0.001 {
+            body.buried = buried;
+            Self::cut_buried(body);
+            body.rest_y = body.rates.position.y;
+            return false;
         }
         if !(drop > 0.001 && drop <= SEAT_REACH) {
             return false;
@@ -3434,6 +3555,7 @@ impl PropDynamics {
     fn row_corrections(
         &mut self,
         world: &BoardWorld,
+        layer: &BoardWorld,
         awake: &[usize],
         iterations: u32,
     ) -> Vec<RetailReactionCorrections> {
@@ -3478,6 +3600,7 @@ impl PropDynamics {
         };
         let reduction = self.tuning.solver.ground_reduction;
         let mut ground: Vec<(skate_core::physics::contact_reduction::ContactRecord, RetailContactMaterial)> = Vec::new();
+        let rows_of_pieces = std::sync::Arc::clone(&self.placed_rows);
         for &index in awake {
             let tuning = self.bodies[index].tuning;
             let box_primitive = self.bodies[index].box_primitive();
@@ -3488,8 +3611,7 @@ impl PropDynamics {
             let support = self.row_support(world_reaction, Vector3::ZERO);
             // The world contacts go through retail's reduction (at most four coplanar points per group).
             ground.clear();
-            for index_in_world in near_triangles(world, bounds) {
-                let triangle = &world.triangles()[index_in_world];
+            for triangle in ground_triangles(world, layer, &rows_of_pieces, bounds) {
                 let Some(manifold) = primitive_triangle_world_contacts(
                     box_primitive,
                     triangle.triangle,
@@ -3522,13 +3644,24 @@ impl PropDynamics {
                 if !self.bodies[index].bounds().overlaps(self.bodies[other].bounds().expanded(tuning.contact_padding)) {
                     continue;
                 }
-                let Some(manifold) = primitive_pair_contacts(
+                let Some(mut manifold) = primitive_pair_contacts(
                     box_primitive,
                     self.bodies[other].box_primitive(),
                     pair_settings,
                 ) else {
                     continue;
                 };
+                // Only what is deeper than where the two were placed pushes.
+                let placed = self.placed_overlap(index, other, pair_settings);
+                if placed > 0.0 {
+                    let deepest = manifold.points[..manifold.count].iter().map(|p| -dot(sub(p.a, p.b), manifold.normal)).fold(0.0, f32::max);
+                    if deepest <= placed + 0.002 {
+                        continue;
+                    }
+                    for p in &mut manifold.points[..manifold.count] {
+                        p.b = sub(p.b, scale(manifold.normal, placed));
+                    }
+                }
                 self.bodies[index].contacts += 1;
                 let other_velocity = self.bodies[other].rates.linear_velocity;
                 self.note_audio_contact(index, &manifold, other_velocity, 0);
@@ -3612,10 +3745,28 @@ impl PropDynamics {
         reactions
     }
 
+    /// skate_vita: how deep the contact boxes of two placed props stand in each other where they were placed (0: apart).
+    /// Ramps side by side do by design (their skirts flare past their sides: two medium wedges by 70 cm) and rested like
+    /// that; solved in full, the first knock threw them a metre apart.
+    fn placed_overlap(&self, a: usize, b: usize, settings: PrimitivePairSettings) -> f32 {
+        let (a, b) = (&self.bodies[a], &self.bodies[b]);
+        if !a.seated || !b.seated {
+            return 0.0;
+        }
+        let placed = |body: &PropBody| ContactPrimitive::RoundedBox {
+            center: add(body.spawn_origin, mul_basis(body.spawn_basis, body.local_center)),
+            basis: body.spawn_basis,
+            half_extents: body.half_extents,
+            radius: 0.0,
+        };
+        primitive_pair_contacts(placed(a), placed(b), settings)
+            .map_or(0.0, |m| m.points[..m.count].iter().map(|p| -dot(sub(p.a, p.b), m.normal)).fold(0.0, f32::max))
+    }
+
     /// Impulse and positional corrections for one awake body against the
     /// static world and every other prop box (asleep props are immovable).
     /// The engine's older pass (NOT RETAIL), used when `row_solver` is off.
-    fn contact_corrections(&mut self, index: usize, world: &BoardWorld) -> RetailReactionCorrections {
+    fn contact_corrections(&mut self, index: usize, world: &BoardWorld, layer: &BoardWorld) -> RetailReactionCorrections {
         let mut corrections = RetailReactionCorrections::default();
         let box_primitive = self.bodies[index].box_primitive();
         let tuning = self.bodies[index].tuning;
@@ -3630,8 +3781,8 @@ impl PropDynamics {
         // a tiled floor touches ~10), which launched a tipping bench at
         // 15 m/s (2026-10-08 street drag trace).
         let mut manifolds = Vec::new();
-        for index_in_world in near_triangles(world, bounds) {
-            let triangle = &world.triangles()[index_in_world];
+        let rows_of_pieces = std::sync::Arc::clone(&self.placed_rows);
+        for triangle in ground_triangles(world, layer, &rows_of_pieces, bounds) {
             let Some(manifold) = primitive_triangle_world_contacts(
                 box_primitive,
                 triangle.triangle,
@@ -3866,6 +4017,22 @@ fn near_triangles(world: &BoardWorld, bounds: skate_core::physics::board_world::
     let (fatness, margin) = world.broadphase_limits();
     let mut out = Vec::new();
     world.triangles_overlapping(0..world.triangles().len(), bounds.expanded(fatness + margin), &mut out);
+    out
+}
+
+/// The ground a prop meets: the static world's triangles near `bounds` and those of the placed terrain pieces
+/// (`rows` of the prop layer's world), which retail has in its world geometry.
+fn ground_triangles<'a>(
+    world: &'a BoardWorld,
+    layer: &'a BoardWorld,
+    rows: &[std::ops::Range<usize>],
+    bounds: skate_core::physics::board_world::query_metadata::Bounds,
+) -> Vec<&'a skate_core::physics::board_world::WorldTriangle> {
+    let mut out: Vec<_> = near_triangles(world, bounds).into_iter().map(|i| &world.triangles()[i]).collect();
+    if !rows.is_empty() {
+        let pieces = crate::camera::world_query::PlacedGround { world: layer, rows };
+        out.extend(near_triangles(layer, bounds).into_iter().filter(|&i| pieces.holds(i)).map(|i| &layer.triangles()[i]));
+    }
     out
 }
 
@@ -4494,6 +4661,84 @@ mod tests {
         assert!(dynamics.moved_ids().is_empty(), "the seated pose is the spawn pose");
         let (origin, _) = dynamics.spawn_pose(7).unwrap();
         assert!((origin.y - BENCH_REST_Y).abs() < 1e-4);
+    }
+
+    /// skate_vita: a prop placed with its collision 10 cm in the floor (the retail ramps' skirts) stays there when it is
+    /// woken: the floor does not push it up.
+    #[test]
+    fn a_prop_sunk_in_the_floor_by_design_stays_down_when_woken() {
+        let sunk = BENCH_REST_Y - 0.1;
+        let (world, mut layer, mut dynamics) = box_fixture([0., sunk, 0.], BENCH_HALF);
+        dynamics.step(&world, &mut layer, &[]);
+        assert!((dynamics.bodies[0].buried - 0.1).abs() < 1e-3, "buried {}", dynamics.bodies[0].buried);
+        assert!((dynamics.bodies[0].origin().y - sunk).abs() < 1e-4, "cutting the box does not move the prop");
+        dynamics.bodies[0].wake();
+        for _ in 0..120 {
+            dynamics.step(&world, &mut layer, &[]);
+            let y = dynamics.bodies[0].origin().y;
+            assert!((y - sunk).abs() < 0.01, "moved from {sunk} to {y}");
+        }
+    }
+
+    /// skate_vita: no ground under a placed prop (not streamed in): it is seated once there is.
+    #[test]
+    fn a_prop_placed_before_its_ground_is_seated_when_the_ground_comes() {
+        let (world, mut layer, mut dynamics) = box_fixture([0., BENCH_REST_Y + 0.025, 0.], BENCH_HALF);
+        let (nothing, ..) = box_fixture([0., BENCH_REST_Y, 0.], BENCH_HALF);
+        let far = Vector3::new(0., BENCH_REST_Y + 50.0, 0.);
+        let basis = dynamics.bodies[0].rates.basis;
+        dynamics.teleport(7, far, basis);
+        dynamics.step(&nothing, &mut layer, &[]);
+        assert!(!dynamics.bodies[0].seated);
+        dynamics.teleport(7, Vector3::new(0., BENCH_REST_Y + 0.025, 0.), basis);
+        for _ in 0..=SEAT_RETRY {
+            dynamics.step(&world, &mut layer, &[]);
+        }
+        let y = dynamics.bodies[0].rates.position.y;
+        assert!((y - BENCH_REST_Y).abs() < 1e-4, "seated at {y}");
+    }
+
+    /// skate_vita: two props placed 30 cm into each other (ramps side by side: their skirts flare) rest like that; one
+    /// woken is not thrown off the other.
+    #[test]
+    fn props_placed_into_each_other_do_not_throw_each_other_off() {
+        let world = super::super::ground::Terrain::Flat.world(floor_material());
+        let mut layer = crate::skate_world::PropCollisionLayer::empty(floor_material()).unwrap();
+        let mut dynamics = PropDynamics::empty(simulation());
+        let places = [Vector3::new(0., REST_Y, 0.), Vector3::new(0.7, REST_Y, 0.)];
+        let ids = places.map(|p| {
+            let spec = thrown(p, Vector3::ZERO);
+            let id = spawn(&mut layer, &mut dynamics, &spec);
+            dynamics.teleport(id, p, spec.basis);
+            id
+        });
+        dynamics.step(&world, &mut layer, &[]);
+        dynamics.bodies.iter_mut().for_each(|b| b.wake());
+        for _ in 0..120 {
+            dynamics.step(&world, &mut layer, &[]);
+        }
+        for (id, place) in ids.iter().zip(places) {
+            let at = dynamics.origin_of(*id).unwrap();
+            assert!(length(sub(at, place)) < 0.02, "from {place:?} to {at:?}");
+        }
+    }
+
+    /// skate_vita: a catalogue item collides with its retail edge codes and surfaces, not edges rebuilt from its
+    /// triangles (a challenge's ramp stopped the board at its lip).
+    #[test]
+    fn an_instance_with_native_faces_keeps_its_edge_codes() {
+        let mut layer = crate::skate_world::PropCollisionLayer::empty(floor_material()).unwrap();
+        let local = box_triangles(0.5);
+        let native = crate::skate_world::NativeFaces { edges: vec![Some([0x04, 0x26, 0x02]); local.len()], surfaces: (0..local.len() as u32).collect(), fuse: Vec::new() };
+        let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let instance = layer.add_instance_with(1, local.clone(), 0, &native, identity, Vector3::ZERO).unwrap();
+        let (flags, cosines) = crate::skate_world::decode_native_edges([0x04, 0x26, 0x02]).unwrap();
+        let range = layer.instances()[instance].range.clone();
+        for (k, t) in layer.world().triangles()[range].iter().enumerate() {
+            assert_eq!(t.tag, k as u32);
+            assert_eq!(t.triangle.feature.edge_cosines, cosines);
+            assert_eq!(t.triangle.feature.flags & 0xE0, flags & 0xE0);
+        }
     }
 
     /// skate_vita: a wheel on the floor at a ramp's lip gets no contact that holds it back.
@@ -6446,10 +6691,10 @@ mod tests {
             ..Default::default()
         };
         let mut types = std::collections::BTreeMap::new();
-        types.insert("other".to_owned(), DmoType { priority: Some(100), audio: None, key: "x".into(), blocks: PropMaterialBlocks::default() });
+        types.insert("other".to_owned(), DmoType { priority: Some(100), audio: None, entity: None, key: "x".into(), blocks: PropMaterialBlocks::default() });
         assert_eq!(dynamics.set_type_data(&types), 0, "no type for this template id");
         assert_eq!(dynamics.body_material(0), authored);
-        types.insert("template".to_owned(), DmoType { priority: Some(100), audio: None, key: "cart".into(), blocks: retail });
+        types.insert("template".to_owned(), DmoType { priority: Some(100), audio: None, entity: None, key: "cart".into(), blocks: retail });
         assert_eq!(dynamics.set_type_data(&types), 1);
         assert_eq!(dynamics.type_key(7), Some("cart"));
         // Upright fixture body: the upright pair.
@@ -6481,7 +6726,7 @@ mod tests {
         let authored = dynamics.bodies[0].inertia;
         assert_eq!(dynamics.body_inertia(0), authored, "no type data: authored damping");
         let mut types = std::collections::BTreeMap::new();
-        types.insert("template".to_owned(), DmoType { priority: Some(100), audio: None, key: "lw_props".into(), blocks: PropMaterialBlocks {
+        types.insert("template".to_owned(), DmoType { priority: Some(100), audio: None, entity: None, key: "lw_props".into(), blocks: PropMaterialBlocks {
             linear_drag: Some(0.1), angular_drag: Some(0.35), ..Default::default() } });
         assert_eq!(dynamics.set_type_data(&types), 1);
         let inertia = dynamics.body_inertia(0);
@@ -6520,7 +6765,7 @@ mod tests {
         let authored = dynamics.bodies[0].inertia;
         let h = dynamics.bodies[0].authored_half_extents;
         let mut types = std::collections::BTreeMap::new();
-        types.insert("template".to_owned(), DmoType { priority: Some(100), audio: None, key: "dt_keg".into(), blocks: PropMaterialBlocks {
+        types.insert("template".to_owned(), DmoType { priority: Some(100), audio: None, entity: None, key: "dt_keg".into(), blocks: PropMaterialBlocks {
             mass: Some(150.0), maximum_linear_velocity: Some(20.0), maximum_angular_velocity: Some(10.0),
             inertia_scale: Some([1.2; 3]), inertia_offset: Some([0.0, 0.5, 0.0]), ..Default::default() } });
         assert_eq!(dynamics.set_type_data(&types), 1);

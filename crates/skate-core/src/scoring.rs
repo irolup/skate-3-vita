@@ -41,6 +41,13 @@ pub struct Snapshot {
     pub grind_reward: f32,       //4776
 }
 
+/// A score step's start, for [`ScoreHolder::step_award`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepStart {
+    pub baseline: i32,
+    pub publishes: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ScoreHolder {
     pub snapshot: Snapshot,
@@ -49,6 +56,8 @@ pub struct ScoreHolder {
     type_history: [i8; SCORE_TYPE_COUNT],   //4760
     pending_sequence: bool,                 //7260
     suppressed: bool,                       //7261 (physical output, not difficulty)
+    /// Publishes so far: `last_reward` (+0x24) counts only in the step it was published (82DA3574 clears it).
+    publishes: u32,
 }
 
 impl Default for ScoreHolder {
@@ -60,6 +69,7 @@ impl Default for ScoreHolder {
             type_history: [0; SCORE_TYPE_COUNT],
             pending_sequence: false,
             suppressed: false,
+            publishes: 0,
         }
     }
 }
@@ -67,6 +77,16 @@ impl Default for ScoreHolder {
 impl ScoreHolder {
     pub fn has_pending_sequence(&self) -> bool {
         self.pending_sequence
+    }
+    /// The score step's start (82DA3574): the baseline (+0x34 = the banked total) and the publish count.
+    pub fn step_start(&self) -> StepStart {
+        StepStart { baseline: self.snapshot.accumulated as i32, publishes: self.publishes }
+    }
+    /// Block +0x88 (82DA6818): (int)max(the reward published this step, the banked total) - the step's baseline;
+    /// the points banked in this step, the line's remainder in its last step.
+    pub fn step_award(&self, start: StepStart) -> i32 {
+        let reward = if self.publishes != start.publishes { self.snapshot.last_reward } else { 0.0 };
+        reward.max(self.snapshot.accumulated) as i32 - start.baseline
     }
     /// Non-air collectors use6198 then add directly to accumulator32.
     pub fn credit_trick(&mut self, scorable: Scorable, reward: f32) {
@@ -137,6 +157,7 @@ impl ScoreHolder {
             s.line += reward;
         }
         s.last_reward = reward;
+        self.publishes = self.publishes.wrapping_add(1);
         s.accumulated = 0.0;
         s.general_pending = 0.0;
         s.fingerflip_pending = 0.0;
@@ -190,6 +211,22 @@ mod tests {
         h.finish_line();
         assert_eq!(h.snapshot.completed_lines, 22.0);
         assert_eq!(h.repetition_count(FLIP), Some(0));
+    }
+    /// Block +0x88 (82DA6818, 82DA3574): only the step's increment; the line's remainder in the step it ends.
+    #[test]
+    fn the_step_award_is_the_points_banked_in_that_step() {
+        let mut h = ScoreHolder::default();
+        let s = h.step_start();
+        h.end_trick(FLIP, 300.0);
+        h.finish_collector();
+        h.reward_sequence(1.0);
+        assert_eq!(h.step_award(s), 300, "an air banks");
+        let s = h.step_start();
+        assert_eq!(h.step_award(s), 0, "a quiet step");
+        h.publish(450.0, true);
+        assert_eq!(h.step_award(s), 150, "the line ends: its remainder");
+        let s = h.step_start();
+        assert_eq!(h.step_award(s), 0, "the published reward counts once");
     }
     #[test]
     fn metric_preserves_flip_bucket_other_classes_flush_it() {

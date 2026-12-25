@@ -2,10 +2,17 @@
 #![forbid(unsafe_code)]
 mod manifest;
 pub use manifest::{AssetError, GameAssets};
+pub mod menu_images;
 pub mod trick_guide;
 pub mod challenge_map;
 pub mod ice_camera;
 pub mod scene_clip;
+pub mod scene_clip_compact;
+// Phase 5 pin 91e1d53e: the NIS scene table, movie rows and subtitles.
+pub mod scene_table;
+pub mod subtitles;
+pub mod movie_pack;
+pub mod movie_rows;
 pub mod abin;
 pub mod animation_banks;
 pub mod animation_frames;
@@ -39,3 +46,11 @@ pub mod ped_nav;
 pub mod roads;
 pub mod trigger_volumes;
 pub mod tips_loader;
+// Phase 5 C2: the career and challenge logic of upstream PR #68 (06f27a5c), copied as is.
+pub mod career_save;
+pub mod teammate_presets;
+pub mod career_summary;
+pub mod objective_program;
+pub mod progression;
+pub mod career_pack;
+pub mod career_rows;

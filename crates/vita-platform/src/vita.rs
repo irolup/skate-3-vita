@@ -152,6 +152,11 @@ pub fn allow_current_thread_on(cores: &[u32]) -> i32 {
     unsafe { sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), mask as i32) }
 }
 
+/// The calling thread's priority now (diagnostics: whether a spawned thread inherits its creator's).
+pub fn current_thread_priority() -> i32 {
+    unsafe { sceKernelGetThreadCurrentPriority() }
+}
+
 /// Changes the calling thread's priority (lower is more urgent; user threads use
 /// 64–191, the default is 160). Returns the system's result code.
 pub fn set_current_thread_priority(priority: i32) -> i32 {
@@ -171,13 +176,15 @@ pub fn fpscr() -> u32 {
     value
 }
 
-/// Audio output frames per buffer (5.3 ms at 48 kHz).
-pub const AUDIO_FRAMES: usize = 256;
+/// Audio output frames per buffer (10.7 ms at 48 kHz). At 256 a render spike (skating: 16 voices at about 4 ms of each
+/// 5.3 ms block, spikes of 15 ms and more) was a gap: 4 to 16% of blocks ran over, heard as crackling once the music
+/// was added (30 Nov 2026). Twice the block absorbs the shorter spikes for 5 ms more latency.
+pub const AUDIO_FRAMES: usize = 512;
 pub const AUDIO_RATE: u32 = 48_000;
 
 /// Starts the audio thread: one SceAudio main port, 48 kHz stereo 16-bit.
 /// `fill` writes `AUDIO_FRAMES` interleaved stereo frames per call; output blocks on
-/// the hardware, so `fill` runs every 5.3 ms. Returns false if the port did not open.
+/// the hardware, so `fill` runs every 10.7 ms. Returns false if the port did not open.
 pub fn start_audio(mut fill: impl FnMut(&mut [i16]) + Send + 'static) -> bool {
     let port = unsafe {
         sceAudioOutOpenPort(
@@ -193,8 +200,8 @@ pub fn start_audio(mut fill: impl FnMut(&mut [i16]) + Send + 'static) -> bool {
     }
     std::thread::Builder::new()
         .name("audio".into())
-        // The retail audio host runs here too (the reference ran it on an 8 MB main thread).
-        .stack_size(2 * 1024 * 1024)
+        // The retail audio render runs here: it used 21 KiB (29 Nov 2026; the host has its own thread).
+        .stack_size(512 * 1024)
         .spawn(move || {
             pin_current_thread(2);
             set_current_thread_priority(64);

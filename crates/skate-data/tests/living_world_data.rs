@@ -150,7 +150,7 @@ fn skater_trick_profiles_hold_ollies_and_flips_for_every_pool_character() {
     }
     let d = &t.profiles["default"];
     assert!(!d.regular.is_empty() && !d.nollie.is_empty());
-    for c in living_world::skater_characters(&bytes, &[]).unwrap() {
+    for c in living_world::skater_characters(&bytes).unwrap() {
         let p = t.for_character(&c.key).unwrap_or_else(|| panic!("{} has no profile", c.key));
         assert!(!p.regular.is_empty(), "{}", c.key);
     }
@@ -162,9 +162,11 @@ fn skater_pool_and_lines_load() {
         eprintln!("skipped: set SKATE3_ASSET_ROOT to an export with skater_profiles.json and skater_paths");
         return;
     };
-    let chars = living_world::skater_characters(&std::fs::read(profiles).unwrap(), &[]).unwrap();
-    // 42-character pool [data] minus the 4 teammates nobody recruited yet.
-    assert_eq!(chars.len(), 38, "{:?}", chars.iter().map(|c| &c.key).collect::<Vec<_>>());
+    let chars = living_world::skater_characters(&std::fs::read(profiles).unwrap()).unwrap();
+    // 42-character pool [data]; the 4 teammates carry save slots 1..4 (the pool takes them only with a look).
+    assert_eq!(chars.len(), 42, "{:?}", chars.iter().map(|c| &c.key).collect::<Vec<_>>());
+    let slots: Vec<_> = chars.iter().filter_map(|c| c.save_slot.map(|s| (c.key.as_str(), s))).collect();
+    assert_eq!(slots, [("teammate_01", 1), ("teammate_02", 2), ("teammate_03", 3), ("teammate_04", 4)]);
     let mut total = 0;
     for entry in std::fs::read_dir(paths).unwrap() {
         let path = entry.unwrap().path();
@@ -176,7 +178,10 @@ fn skater_pool_and_lines_load() {
         let (unique, _) = aipath::district_paths(&tiles).unwrap();
         let lines = living_world::skater_lines(unique.iter().map(|d| &d.path));
         assert_eq!(lines.len(), unique.len());
-        total += lines.len();
+        // The total is the stock disc's three districts; DLC park packs only have to load.
+        if DISTRICTS.iter().any(|(d, ..)| path.file_stem().and_then(|s| s.to_str()) == Some(*d)) {
+            total += lines.len();
+        }
     }
     assert_eq!(total, 1_691);
 }
@@ -231,7 +236,7 @@ fn replay_cursor_rides_every_exported_line() {
         };
         for &id in lines.keys() {
             let (c, branches, frames, max_jump) = run(id);
-            // A recorded line moves at most a few metres per 60 Hz frame (p90 speed 16 m/s [data]).
+            // A recorded line moves at most a few meters per 60 Hz frame (p90 speed 16 m/s [data]).
             assert!(max_jump < 3.0, "{district} {:02x?}: {max_jump} m in one frame", &id[..8]);
             total.0 += 1;
             total.1 += branches;
@@ -531,3 +536,18 @@ fn npc_skater_trick_slots_and_phase_changes_on_the_exported_lines() {
     assert!(short * 3 > changes, "many phases are shorter than a crossfade ({short} of {changes})");
 }
 
+
+#[test]
+fn every_ai_profile_carries_its_landing_skill() {
+    let Some(profiles) = find("skater_profiles.json") else {
+        eprintln!("skipped: set SKATE3_ASSET_ROOT to an export with skater_profiles.json");
+        return;
+    };
+    let t = living_world::skater_trick_profiles(&std::fs::read(profiles).unwrap()).unwrap();
+    // The landing roll's four fields are on all 193 records [data].
+    assert_eq!(t.landing.len(), 193);
+    let ftl = t.landing["busenitz_ftl"];
+    assert_eq!((ftl.tiers, ftl.per_half_turn), ([100.0, 100.0, 100.0, 100.0], 0.0));
+    let skate = t.landing["ali_boulala_skate"];
+    assert_eq!((skate.tiers, skate.per_half_turn), ([85.0, 75.0, 70.0, 75.0], 0.8));
+}

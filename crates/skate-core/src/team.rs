@@ -5,8 +5,12 @@
 //!
 //! Code: enter 82651900, shown 82651A48, keys 82651EE0, highlight 82651E50, select 82651C70; natives GetTeamData
 //! 825C36B0, GetSelectedTeammateData 825C38F0, GetEditSkaterOptions 825C39E8 (labels at 0x83025ECC).
-//! NOT RETAIL YET: the logo page lists no logos (their textures are not baked); the members' photos are not rendered;
-//! Import Skater does nothing (FE 0x44 is not ported).
+//! The logos (Phase 5 C11f F2): the movie lists `GetNumTeamLogos` thumbnails by `GetLogoAssetID(i)` (the texture's
+//! name); moving over one calls `SelectLogo(i, true)` (a preview in the header, SetState 0x15), A calls
+//! `SelectLogo(i, false)` (826524B8: write the logo, close). A new career's forced pick is the same movie in mode 2
+//! (SetState 0x1E, every key goes to the movie, no Back; research b1011). The Y page (mode 1) writes a logo at once
+//! (826524B8 does not read the flag there, decoded).
+//! The members' photos are not rendered; Import Skater does nothing (FE 0x44 is not ported).
 
 /// Movie states (the movie's `State_*`).
 pub const STATE_TEAMMATES: i32 = 10;
@@ -35,6 +39,8 @@ pub enum Effect {
     RenameTeam,
     /// Import Skater (FE 0x44).
     Import(usize),
+    /// A logo was taken (`SelectLogo(i, false)`): its row key.
+    SetLogo(String),
     /// The team has no name (82651A48: popup 0x12E, `ID_TEAM_MANAGEMENT_EMPTY_TEAM_NAME`, OK).
     EmptyTeamName,
 }
@@ -54,6 +60,16 @@ pub enum Key {
 enum Mode {
     Teammates,
     Logos,
+    /// A new career's forced logo pick (mode 2).
+    ForcedLogo,
+}
+
+/// A team logo row of the picker (the manifest's `team_logos`, in picker order): its stable key and the name of its
+/// texture, the asset name the movie loads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogoRow {
+    pub key: String,
+    pub asset: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,16 +86,94 @@ pub struct Team {
     pub effects: Vec<Effect>,
     /// B on the members: the screen closes.
     pub closed: bool,
+    /// The picker's rows, the team's logo (a row key; None = the data's fallback, no picture) and the hovered row.
+    pub logos: Vec<LogoRow>,
+    pub logo: Option<String>,
+    pub preview: Option<usize>,
 }
 
 impl Team {
     /// Opened on the career team (82651900); `shown` follows when the movie is in.
     pub fn open(name: String, members: Vec<String>) -> Self {
-        Self { name, members, selected: 0, mode: Mode::Teammates, states: Vec::new(), sounds: Vec::new(), effects: Vec::new(), closed: false }
+        Self { name, members, selected: 0, mode: Mode::Teammates, states: Vec::new(), sounds: Vec::new(), effects: Vec::new(), closed: false,
+            logos: Vec::new(), logo: None, preview: None }
+    }
+
+    /// The picker's rows and the team's logo (Phase 5 C11f).
+    pub fn with_logos(mut self, logos: Vec<LogoRow>, logo: Option<String>) -> Self {
+        self.logos = logos;
+        self.logo = logo;
+        self
+    }
+
+    /// A new career's forced logo pick (mode 2): the movie opens on its logo grid; no Back.
+    pub fn forced_logo(name: String, members: Vec<String>, logos: Vec<LogoRow>) -> Self {
+        let mut t = Self::open(name, members).with_logos(logos, None);
+        t.mode = Mode::ForcedLogo;
+        t
+    }
+
+    /// The asset name of a row key; unknown or none = no picture.
+    fn asset_of(&self, key: Option<&str>) -> String {
+        key.and_then(|k| self.logos.iter().find(|l| l.key == k)).map(|l| l.asset.clone()).unwrap_or_default()
+    }
+
+    /// `GetTeamData`'s logo: the hovered row's while previewing, else the team's.
+    pub fn logo_asset(&self) -> String {
+        match self.preview.and_then(|i| self.logos.get(i)) {
+            Some(row) => row.asset.clone(),
+            None => self.asset_of(self.logo.as_deref()),
+        }
+    }
+
+    /// `GetLogoAssetID(i)`: out of range = the fallback row, no picture.
+    pub fn logo_asset_at(&self, i: i64) -> String {
+        usize::try_from(i).ok().and_then(|i| self.logos.get(i)).map(|l| l.asset.clone()).unwrap_or_default()
+    }
+
+    /// `SelectLogo(i, preview)` (826524B8, decoded). Mode 2 (the forced pick): preview = SetState 0x15 for the hovered
+    /// row, else take the row and close. The pause menu's logo page (mode 1) ignores the flag: a row other than the
+    /// team's current logo is written at once, the header refreshes (0x15) and the page stays (B goes back to the cards).
+    pub fn select_logo(&mut self, i: i64, preview: bool) {
+        let Some(i) = usize::try_from(i).ok().filter(|&i| i < self.logos.len()) else { return };
+        if self.mode == Mode::ForcedLogo {
+            if preview {
+                self.preview = Some(i);
+                self.states.push(0x15);
+                return;
+            }
+            let key = self.logos[i].key.clone();
+            self.logo = Some(key.clone());
+            self.preview = None;
+            self.effects.push(Effect::SetLogo(key));
+            self.sounds.push("core_a_button");
+            self.closed = true;
+            return;
+        }
+        let key = self.logos[i].key.clone();
+        if self.logo.as_deref() != Some(key.as_str()) {
+            self.logo = Some(key.clone());
+            self.effects.push(Effect::SetLogo(key));
+            self.states.push(0x15);
+        }
+    }
+
+    /// `GetNewTeamState` (825C3D08): 10 on a new career's forced logo pick (the movie's team page), else 0.
+    pub fn new_team_state(&self) -> usize {
+        usize::from(self.mode == Mode::ForcedLogo) * 10
+    }
+
+    /// The movie is in (82651A48) on the forced pick: its grid state.
+    fn forced_shown(&mut self) {
+        self.states.push(STATE_NEW_CAREER_LOGOS);
     }
 
     /// The movie is in (82651A48): the members, the selection, and a warning when the team has no name.
     pub fn shown(&mut self) {
+        if self.mode == Mode::ForcedLogo {
+            self.forced_shown();
+            return;
+        }
         self.states.extend([STATE_TEAMMATES, STATE_TEAMMATE_INFO]);
         if self.name.is_empty() {
             self.effects.push(Effect::EmptyTeamName);
@@ -130,11 +224,15 @@ impl Team {
 
     /// One key of the C++ handler (82651EE0).
     pub fn key(&mut self, key: Key) -> bool {
+        if self.mode == Mode::ForcedLogo {
+            return false; // every key goes to the movie (82651EE0 returns 0 in mode 2); no Back
+        }
         match key {
             Key::Back => {
                 self.sounds.push("core_b_button");
                 if self.mode == Mode::Logos {
                     self.mode = Mode::Teammates;
+                    self.preview = None;
                     self.states.extend([STATE_TEAMMATES, STATE_TEAMMATE_INFO]);
                 } else {
                     self.closed = true;
@@ -173,6 +271,41 @@ impl Team {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows() -> Vec<LogoRow> {
+        ["mongo", "team_blue_1"].map(|n| LogoRow { key: format!("logo_{n}"), asset: format!("logo_object_team_logo_{n}_mat") }).to_vec()
+    }
+
+    #[test]
+    fn the_logo_page_lists_by_index_and_writes_a_logo_at_once_then_b_goes_back() {
+        let mut t = Team::open("T".into(), vec!["Me".into()]).with_logos(rows(), None);
+        t.shown();
+        assert_eq!(t.logo_asset(), "", "no logo yet: no picture");
+        assert_eq!(t.logo_asset_at(1), "logo_object_team_logo_team_blue_1_mat");
+        assert_eq!(t.logo_asset_at(9), "");
+        t.key(Key::Logos);
+        t.select_logo(1, true); // the flag is not read on this page
+        assert_eq!((t.logo.as_deref(), t.effects.last(), t.states.last()), (Some("logo_team_blue_1"), Some(&Effect::SetLogo("logo_team_blue_1".into())), Some(&0x15)));
+        assert_eq!(t.logo_asset(), "logo_object_team_logo_team_blue_1_mat");
+        let n = t.effects.len();
+        t.select_logo(1, false);
+        assert_eq!(t.effects.len(), n, "the same logo again changes nothing");
+        assert!(!t.closed);
+        t.key(Key::Back);
+        assert_eq!(t.states.last(), Some(&STATE_TEAMMATE_INFO));
+    }
+
+    #[test]
+    fn the_forced_pick_has_no_back_takes_every_key_to_the_movie_and_closes_on_a_pick() {
+        let mut t = Team::forced_logo("T".into(), vec!["Me".into()], rows());
+        t.shown();
+        assert_eq!(t.states, [STATE_NEW_CAREER_LOGOS]);
+        assert!(!t.key(Key::Back) && !t.closed);
+        assert!(!t.key(Key::Logos));
+        t.select_logo(0, false);
+        assert!(t.closed);
+        assert_eq!(t.effects, [Effect::SetLogo("logo_mongo".into())]);
+    }
 
     fn team() -> Team {
         let mut t = Team::open("Rippers".into(), vec!["Me".into()]);

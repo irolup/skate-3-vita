@@ -119,16 +119,21 @@ impl Hud {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("hud-load".into())
-            .stack_size(4 * 1024 * 1024)
+            .stack_size(crate::LOADER_STACK)
             .spawn(move || {
                 crate::alloc::tag_thread("load");
                 let _ = vita_platform::vita::pin_current_thread(2);
+                // Loaders yield to the window builder (150) and the render thread (140).
+                vita_platform::vita::set_current_thread_priority(175);
                 let _ = tx.send(load());
-            })
-            .expect("spawn the HUD loader");
-        *self = Hud::Loading(rx);
+            });
+        // No memory for its stack: asked again next frame (the dropped sender never answers).
+        match spawned {
+            Ok(_) => *self = Hud::Loading(rx),
+            Err(e) => println!("retail HUD: loader not started: {e}"),
+        }
     }
 
     /// Still starting up for the first time: the load, the first movie build or the texture
@@ -216,19 +221,26 @@ impl Hud {
             ready.runtime = None;
             let (source, feed, generation) = (ready.source.clone(), input(&shared.hud_latest), target);
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("hud-build".into())
-                .stack_size(4 * 1024 * 1024)
+                .stack_size(crate::LOADER_STACK)
                 .spawn(move || {
                     crate::alloc::tag_thread("load");
                     let _ = vita_platform::vita::pin_current_thread(2);
+                    // Loaders yield to the window builder (150) and the render thread (140).
+                    vita_platform::vita::set_current_thread_priority(175);
+                // Loaders yield to the window builder (150) and the render thread (140).
+                vita_platform::vita::set_current_thread_priority(175);
                     let started = Instant::now();
                     let result = serde_json::from_slice::<serde_json::Value>(&source).map_err(|e| e.to_string()).and_then(|json| Runtime::load(&json, feed));
                     println!("retail HUD: movie built in {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
                     let _ = tx.send(result);
-                })
-                .expect("spawn the HUD builder");
-            ready.rebuilding = Some((generation, rx));
+                });
+            // The stack comes from the little the kernel has left: without it the build is asked again next frame.
+            match spawned {
+                Ok(_) => ready.rebuilding = Some((generation, rx)),
+                Err(e) => println!("retail HUD: builder not started: {e}"),
+            }
         }
         let Some(runtime) = &mut ready.runtime else { return };
         if !play {
@@ -268,6 +280,8 @@ impl Hud {
 const MARKER: &str = "private/session-marker";
 /// The meshes of the Object Dropper row in the marker panel's `hud.json`: its B icon, its label's two font passes.
 const DROPPER_ROW: [usize; 3] = [6, 9, 10];
+/// The first row's icon (the D-pad with Up).
+const UP_ICON: usize = 8;
 /// The panel's frame in the same list: the bottom corners, and the two sides that stretch between the corners.
 const PANEL_BOTTOM: [usize; 2] = [3, 4];
 const PANEL_SIDES: [usize; 2] = [2, 5];
@@ -310,8 +324,9 @@ struct MarkerVertex {
 /// plays while a return is held.
 pub struct Marker {
     draws: Vec<apt_scene::Draw>,
-    /// The panel in a skate.Park (retail `hudphonelist`: Edit Park, then Reset All Props on Y), once the menus' font is in.
-    park_draws: Option<Vec<apt_scene::Draw>>,
+    /// The panel with more rows than the data's three (retail `hudphonelist`), once the menus' font is in: for a
+    /// skate.Park (Edit Park, Reset All Props on Y) and for the music (Previous Track, Next Track): (park, music).
+    laid: Option<((bool, bool, bool), Vec<apt_scene::Draw>)>,
     /// The Object Dropper is installed: the row works.
     dropper_row: bool,
     noise: skate_sim::DissolveNoise,
@@ -362,7 +377,7 @@ impl Marker {
             .collect();
         let dissolve = vita_render::apt::Dissolve::new(&skate_sim::DissolveNoise::texture());
         println!("session marker overlay: {} meshes, {} textures", hud.meshes.len(), hud.textures.len());
-        Ok(Self { draws, park_draws: None, dropper_row, noise: skate_sim::DissolveNoise::default(), dissolve, clock: Instant::now(), ui_time: 0.0 })
+        Ok(Self { draws, laid: None, dropper_row, noise: skate_sim::DissolveNoise::default(), dissolve, clock: Instant::now(), ui_time: 0.0 })
     }
 
     /// The noise stream runs on the UI clock, 1/60 s a step, whether shown or not.
@@ -376,50 +391,91 @@ impl Marker {
     }
 
     /// The dissolve (under the trick display) while a return is held.
-    pub fn draw_dissolve(&mut self, view: &skate_sim::MarkerView) {
-        if view.progress > 0.0 {
+    pub fn draw_dissolve(&mut self, amount: f32) {
+        if amount > 0.0 {
             let (scroll, first, second) = self.noise.params();
-            self.dissolve.draw(scroll, first, second, view.progress);
+            self.dissolve.draw(scroll, first, second, amount);
         }
     }
 
-    /// The prompt panel while LB is held; in a skate.Park with the Object Dropper, its park rows when they are laid.
-    pub fn draw_panel(&self, apt: &mut Apt, view: &skate_sim::MarkerView, in_park: bool) {
+    /// The prompt panel while LB is held: with its park and music rows when `lay_rows` laid them.
+    pub fn draw_panel(&self, apt: &mut Apt, view: &skate_sim::MarkerView, in_park: bool, music: bool, photographer: bool) {
         if view.visible {
-            match self.park_draws.as_ref().filter(|_| in_park) {
-                Some(park) => apt.draw(park),
+            match self.laid.as_ref().filter(|(rows, _)| *rows == (in_park, music, photographer)) {
+                Some((_, draws)) => apt.draw(draws),
                 None => apt.draw(&self.draws),
             }
         }
     }
 
-    /// Lays the panel's skate.Park rows from the menus' font and strings, once. NOT RETAIL YET: the panel's rows stand in
-    /// for the phone movie; the Y row's spacing is the rows' own, its icon the Vita's Triangle.
-    pub fn lay_park_rows(&mut self, text: Option<(&skate_ui::fe::apt_text::Font, &str, &str)>) {
-        let (Some((font, edit, reset)), true, None) = (text, self.dropper_row, &self.park_draws) else { return };
+    /// Lays the panel's extra rows from the menus' font and strings, once per set. NOT RETAIL YET: the panel's rows
+    /// stand in for the phone movie; the added rows' spacing is the rows' own; the Y row's icon is the Vita's Triangle;
+    /// the D-pad Left and Right icons are the data's D-pad Up icon turned.
+    pub fn lay_rows(&mut self, text: Option<(&skate_ui::fe::apt_text::Font, [&str; 5])>, in_park: bool, music: bool, photographer: bool) {
+        // While an anywhere photo runs the B row is Place Photographer (retail), in place of the park's and the dropper's.
+        let park = in_park && self.dropper_row && !photographer;
+        if (!park && !music && !photographer) || self.laid.as_ref().is_some_and(|(rows, _)| *rows == (in_park, music, photographer)) {
+            return;
+        }
+        let Some((font, [edit, reset, previous, next, place])) = text else { return };
         let Some(foreground) = font.foreground.as_deref() else { return };
+        let extra = usize::from(park) + 2 * usize::from(music);
         let mut draws = self.draws.clone();
+        let more = ROW_STEP * extra as f32;
         for &i in &PANEL_BOTTOM {
-            draws[i].vertices.iter_mut().for_each(|v| v.position[1] += ROW_STEP);
+            draws[i].vertices.iter_mut().for_each(|v| v.position[1] += more);
         }
         for &i in &PANEL_SIDES {
             let bottom = draws[i].vertices.iter().map(|v| v.position[1]).fold(f32::MIN, f32::max);
-            draws[i].vertices.iter_mut().filter(|v| v.position[1] == bottom).for_each(|v| v.position[1] += ROW_STEP);
+            draws[i].vertices.iter_mut().filter(|v| v.position[1] == bottom).for_each(|v| v.position[1] += more);
         }
-        // The B row says Edit Park, in the fuller rows' look; the row below it is new, with the icon first.
-        let row = |pass: usize, text: &str, y: f32| {
+        // A row's label, `down` rows under the third (the B row), in the fuller rows' look.
+        let row = |pass: usize, text: &str, down: usize| {
             let (font, shift) = if pass == 0 { (font, 0.0) } else { (foreground, 1.0) };
             let mut draw = self.draws[ROW_PASSES[pass]].clone();
-            draw.vertices = apt_scene::label(font, text, ROW_TEXT[0] + shift, y, ROW_HEIGHT);
+            draw.vertices = apt_scene::label(font, text, ROW_TEXT[0] + shift, ROW_TEXT[1] + ROW_STEP * down as f32, ROW_HEIGHT);
             draw
         };
-        draws[DROPPER_ROW[1]] = row(0, edit, ROW_TEXT[1]);
-        draws[DROPPER_ROW[2]] = row(1, edit, ROW_TEXT[1]);
-        draws.push(crate::button_icons::draw(crate::button_icons::Icon::Triangle, ICON[0], ICON[1], ICON[2]));
-        draws.push(row(0, reset, ROW_TEXT[1] + ROW_STEP));
-        draws.push(row(1, reset, ROW_TEXT[1] + ROW_STEP));
-        self.park_draws = Some(draws);
+        // The B row says Edit Park in a park.
+        if park {
+            draws[DROPPER_ROW[1]] = row(0, edit, 0);
+            draws[DROPPER_ROW[2]] = row(1, edit, 0);
+        }
+        if photographer {
+            draws[DROPPER_ROW[0]].multiply[3] = 1.0;
+            draws[DROPPER_ROW[1]] = row(0, place, 0);
+            draws[DROPPER_ROW[2]] = row(1, place, 0);
+        }
+        let mut down = 1;
+        if park {
+            draws.push(crate::button_icons::draw(crate::button_icons::Icon::Triangle, ICON[0], ICON[1], ICON[2]));
+            draws.push(row(0, reset, down));
+            draws.push(row(1, reset, down));
+            down += 1;
+        }
+        if music {
+            for (text, left) in [(previous, true), (next, false)] {
+                draws.push(turned(&self.draws[UP_ICON], left, ROW_STEP * (2 + down) as f32));
+                draws.push(row(0, text, down));
+                draws.push(row(1, text, down));
+                down += 1;
+            }
+        }
+        self.laid = Some(((in_park, music, photographer), draws));
     }
+}
+
+/// The D-pad Up icon turned to Left or Right, `below` under its own row.
+fn turned(up: &apt_scene::Draw, left: bool, below: f32) -> apt_scene::Draw {
+    let mut draw = up.clone();
+    let count = draw.vertices.len().max(1) as f32;
+    let [cx, cy] = draw.vertices.iter().fold([0.0, 0.0], |c, v| [c[0] + v.position[0] / count, c[1] + v.position[1] / count]);
+    for v in &mut draw.vertices {
+        let (dx, dy) = (v.position[0] - cx, v.position[1] - cy);
+        let (x, y) = if left { (dy, -dx) } else { (-dy, dx) };
+        v.position = [cx + x, cy + y + below];
+    }
+    draw
 }
 
 const METER: &str = "private/ui/manualmeter.linked.json";
@@ -510,12 +566,21 @@ impl Minimap {
             }
             apt.add_texture(&format!("{}{name}", skate_ui::minimap::TEXTURE_PREFIX), w as u32, h as u32, &bytes);
         }
+        // The challenges' icons: a missing one just draws nothing.
+        for name in skate_ui::minimap::CHALLENGE_TEXTURES {
+            let e = &manifest["images"][format!("texture/{name}")];
+            let (Some(rgba), Some(w), Some(h)) = (e["rgba"].as_str(), e["width"].as_u64(), e["height"].as_u64()) else { continue };
+            let Ok(bytes) = skate_data::vfs::read(&Path::new(ROOT).join(MENU_SET).join(rgba)) else { continue };
+            if bytes.len() == (w * h * 4) as usize {
+                apt.add_texture(&format!("{}{name}", skate_ui::minimap::TEXTURE_PREFIX), w as u32, h as u32, &bytes);
+            }
+        }
         Ok(Self { map, tracker: Default::default(), icons: Vec::new() })
     }
 
     /// One displayed frame while playing: `dt` seconds, the setting, the player's position, the camera's forward and the
     /// called skaters' positions (`mini_skater` each, retail's AI slots with +0x7A, b565). False on a script error.
-    pub fn frame(&mut self, dt: f32, setting: bool, player: glam::Vec3, forward: glam::Vec3, called: &[glam::Vec3]) -> bool {
+    pub fn frame(&mut self, dt: f32, setting: bool, player: glam::Vec3, forward: glam::Vec3, called: &[glam::Vec3], extra: &[skate_core::minimap::Icon]) -> bool {
         self.tracker.step(dt, player.to_array(), forward.to_array());
         self.icons.clear();
         self.icons.extend(called.iter().enumerate().map(|(i, p)| skate_core::minimap::Icon {
@@ -528,6 +593,8 @@ impl Minimap {
             max_distance: 0.0,
             colour: [1.0; 4],
         }));
+        // A race's next gates and its finish (group `race`).
+        self.icons.extend(extra.iter().cloned());
         // Our HUD draws in play only, so the HUD is on there; Free Play (mode 3) follows the row.
         self.map.update(skate_core::minimap::visible(true, 3, setting), &self.tracker).is_ok()
     }

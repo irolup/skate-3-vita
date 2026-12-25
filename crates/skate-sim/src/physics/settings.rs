@@ -54,6 +54,8 @@ pub(crate) struct PhysicsSettings {
     pub hall_of_meat: Option<skate_core::hall_of_meat::Tuning>,
     /// The same record's BodyTweak poses and gesture dead zone; None leaves the pose stats unfed.
     pub hall_of_meat_poses: Option<skate_core::hall_of_meat::PoseTable>,
+    /// The same record's twelve score graphs (Phase 5 CH: the Hall of Meat challenges read the bail's score); None scores 0.
+    pub hall_of_meat_scoring: Option<skate_core::hall_of_meat::HomScoring>,
 }
 
 impl PhysicsSettings {
@@ -177,6 +179,7 @@ impl PhysicsSettings {
             }),
             hall_of_meat: load_hall_of_meat(data).map_err(|error| tracing::warn!("HALL_OF_MEAT: no scoring_wipeouts tuning ({error})")).ok(),
             hall_of_meat_poses: load_hall_of_meat_poses(data).map_err(|error| tracing::warn!("HALL_OF_MEAT: no BodyTweak poses ({error})")).ok(),
+            hall_of_meat_scoring: load_hall_of_meat_scoring(data).map_err(|error| tracing::warn!("HALL_OF_MEAT: no score graphs ({error})")).ok(),
         })
     }
 }
@@ -188,6 +191,44 @@ pub(crate) fn load_hall_of_meat(data: &Collections) -> Result<skate_core::hall_o
     let words = data.words::<525>(CLASS, "default", "Hash_1F9B5EA147CBEEE9")?;
     let scale = data.float(CLASS, "default", "Hash_B7514DE7EBDE9D01")?;
     skate_core::hall_of_meat::Tuning::from_words(&words, scale).ok_or_else(|| "BoneSet size".to_owned())
+}
+
+/// `scoring_wipeouts/default` score graphs (PointNegGraphData8 fields, slot order of layout +0x834.., b880 section 1.2).
+pub(crate) fn load_hall_of_meat_scoring(data: &Collections) -> Result<skate_core::hall_of_meat::HomScoring, String> {
+    const CLASS: &str = "Hash_9E4C471BC6EAB615";
+    let mut graphs = [skate_core::hall_of_meat::Graph::default(); 12];
+    for (slot, name) in skate_core::hall_of_meat::graph::FIELDS.iter().enumerate() {
+        let field = data.field(CLASS, "default", name)?;
+        let bytes: Vec<u8> = (0..field.data.len() / 2).filter_map(|i| u8::from_str_radix(&field.data[i * 2..i * 2 + 2], 16).ok()).collect();
+        graphs[slot] = skate_core::hall_of_meat::Graph::from_bytes(&bytes).ok_or_else(|| format!("graph {name} size {}", bytes.len()))?;
+    }
+    Ok(skate_core::hall_of_meat::HomScoring {
+        graphs,
+        entities: entity_points(data, "Hash_9E620977A93D37BA", "Hash_96276C7210F1FDD2")?,
+        props: entity_points(data, "Hash_D0E1C97AF413A1D3", "Hash_F54CF3579C22165B")?,
+        entity_types: entity_types(data),
+    })
+}
+
+/// `scoring_wipeouts/default` {type, points} pairs and their default: EntityCollisionAttribData (0x82DAFAB0) or
+/// EntityDMOCollisionAttribData by prop category (0x82DAFE38).
+fn entity_points(data: &Collections, pairs: &str, default: &str) -> Result<skate_core::hall_of_meat::EntityPoints, String> {
+    const CLASS: &str = "Hash_9E4C471BC6EAB615";
+    let field = data.field(CLASS, "default", pairs)?;
+    let items = field.array.as_ref().map(|a| a.items.as_slice()).unwrap_or_default();
+    let word = |item: &str, i: usize| item.get(i * 8..i * 8 + 8).and_then(|h| u32::from_str_radix(h, 16).ok());
+    let pairs = items.iter().map(|item| word(item, 0).zip(word(item, 1)).ok_or_else(|| format!("entity points item {item}")))
+        .collect::<Result<_, _>>()?;
+    Ok(skate_core::hall_of_meat::EntityPoints { pairs, default: data.integer(CLASS, "default", default)? })
+}
+
+/// Each `scoring_entities` row's EEntityType (8B670C504A363A7C, parents included; 0x82DAF948) by numeric row name.
+fn entity_types(data: &Collections) -> std::collections::BTreeMap<String, u32> {
+    let class = skate_data::attrib_hash::numeric_name("scoring_entities");
+    data.entries().iter().filter(|c| skate_data::attrib_hash::numeric_name(&c.class_name) == class).filter_map(|c| {
+        let kind = data.words::<1>(&c.class_name, &c.key, "Hash_8B670C504A363A7C").ok()?[0];
+        Some((skate_data::attrib_hash::numeric_name(&c.key), kind))
+    }).collect()
 }
 
 /// `scoring_wipeouts/default` BodyTweak elements (`Hash_5717CFCCCA59BD47`, 24 bytes each) and the gesture dead zone

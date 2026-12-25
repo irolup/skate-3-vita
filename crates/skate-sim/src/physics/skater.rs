@@ -156,7 +156,7 @@ pub(crate) struct SkaterRuntime {
 
 impl SkaterRuntime {
     /// A pooled body becoming a new NPC: retail builds a new actor and PhysicalPlayer per NPC (`82590DC0` ->
-    /// `82DB18A0`, b295). Re-runs the load-time initialisers of the per-actor parts the placement does not route
+    /// `82DB18A0`, b295). Re-runs the load-time initializers of the per-actor parts the placement does not route
     /// through the state machine (b299); the placement's ResetSystems port and state Exit / Enter do the rest.
     pub(crate) fn reset_for_new_actor(&mut self, data: &Collections) -> Result<(), String> {
         self.player_input.reset_for_new_actor(data)?;
@@ -246,6 +246,14 @@ impl SkaterRuntime {
         Ok(())
     }
 
+    /// The player's physical state id (`PhysicalStateId`: 100s ground, 200s air, 300 wipeout, 400s grinds, 500s on
+    /// foot, 600s plants, 700s special).
+    pub(crate) fn physical_state_id(&self) -> u32 {
+        // skate_vita (Phase 5 C11): the state the tick's publication wrote. Upstream reads `identifier_8`, which only a
+        // teleport writes: every challenge saw state 0 (no grind, air, wipeout or off board).
+        self.player_input.physical.state.state_16
+    }
+
     /// A teleport is in flight: a host request, a reply not yet published, or a 702 reset not yet applied (b471).
     pub(crate) fn teleport_pending(&self) -> bool {
         self.player_input.pending_teleport().is_some()
@@ -266,6 +274,13 @@ impl SkaterRuntime {
     /// skeleton's root, unlike the host teleport (which left a placed skater drawn where its body was before).
     pub(crate) fn place_by_reply(&mut self, transform: [[f32; 4]; 4], on_board: bool) {
         self.teleport_state.request_manual(transform, on_board);
+    }
+
+    /// The next actor-reply placement lands onto the ground below, as a travel does (retail teleport fit-up `82598428`,
+    /// b475): a race's RepositionAI to a start slot authored above the ground (race_dwtn_02: slots 1.8 m up).
+    pub(crate) fn fit_next_arrival(&mut self) {
+        let fit = self.ground_fit;
+        self.player_input.set_arrival_ground_fit(Some(fit));
     }
     pub fn load(
         asset_root: &Path,

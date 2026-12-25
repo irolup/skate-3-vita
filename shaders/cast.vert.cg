@@ -1,0 +1,17 @@
+// skate vita shadow picture: the skater and board as the sun sees them, flat (skin.vert.cg's skinning, positions only).
+uniform float4x4 sunView;
+uniform float4x4 bones[40];
+
+void main(
+	float3 aPosition,
+	float4 aJoints,
+	float4 aWeights,
+	float2 out vPlace : TEXCOORD0,
+	float4 out gl_Position : POSITION
+) {
+	float4 p = float4(aPosition, 1.0f);
+	float4 world = mul(p, bones[(int)aJoints.x]) * aWeights.x + mul(p, bones[(int)aJoints.y]) * aWeights.y
+	             + mul(p, bones[(int)aJoints.z]) * aWeights.z + mul(p, bones[(int)aJoints.w]) * aWeights.w;
+	gl_Position = mul(float4(world.xyz, 1.0f), sunView);
+	vPlace = gl_Position.xy;
+}

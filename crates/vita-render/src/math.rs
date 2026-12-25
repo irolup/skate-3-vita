@@ -21,6 +21,33 @@ pub fn projection_far(fov_y: f32, far: f32) -> Mat4 {
     Mat4::perspective_rh_gl(fov_y, ASPECT, NEAR, far)
 }
 
+/// The depth terms (A, B) of a GL perspective `view_proj` (clip z = B - A x distance, clip w = distance).
+fn depth_terms(view_proj: &Mat4) -> (f32, f32) {
+    let (z, w) = (view_proj.row(2), view_proj.row(3));
+    let a = -z.truncate().dot(w.truncate()) / w.truncate().length_squared();
+    (a, z.w + a * w.w)
+}
+
+/// The normalized depth `view_proj` gives a point `distance` metres in front of the camera.
+pub fn ndc_depth(view_proj: &Mat4, distance: f32) -> f32 {
+    let (a, b) = depth_terms(view_proj);
+    b / distance - a
+}
+
+/// `view_proj` with its near plane moved out to `near` metres.
+pub fn with_near(view_proj: &Mat4, near: f32) -> Mat4 {
+    let (a, b) = depth_terms(view_proj);
+    let far = b / (a + 1.0);
+    let (a, b) = ((far + near) / (near - far), 2.0 * far * near / (near - far));
+    let w = view_proj.row(3);
+    let z = -a * w + glam::Vec4::W * b;
+    Mat4::from_cols_array_2d(&std::array::from_fn(|c| {
+        let mut column = view_proj.col(c).to_array();
+        column[2] = z[c];
+        column
+    }))
+}
+
 /// View matrix from the camera's world transform (looking along its local -Z, Y up).
 pub fn view(camera_world: Mat4) -> Mat4 {
     camera_world.inverse()
@@ -43,6 +70,23 @@ pub const SKY: [f32; 3] = [0.065, 0.08, 0.10];
 mod tests {
     use super::*;
     use glam::Vec4;
+
+    #[test]
+    fn the_near_plane_moves_out_and_depths_are_read_back() {
+        let camera = Mat4::from_rotation_translation(glam::Quat::from_rotation_y(0.7) * glam::Quat::from_rotation_x(-0.3), Vec3::new(120.0, 30.0, -400.0));
+        let ndc = |vp: &Mat4, distance: f32| {
+            let c = *vp * camera * Vec4::new(1.0, -0.5, -distance, 1.0);
+            c.truncate() / c.w
+        };
+        let vp = projection_far(0.9, 250.0) * view(camera);
+        let moved = with_near(&vp, 10.0);
+        for d in [10.0, 12.0, 60.0, 240.0] {
+            assert!((ndc(&vp, d).z - ndc_depth(&vp, d)).abs() < 1e-3);
+            assert!((ndc(&vp, d).truncate() - ndc(&moved, d).truncate()).length() < 1e-4);
+        }
+        assert!((ndc(&moved, 10.0).z + 1.0).abs() < 1e-2 && (ndc(&moved, 250.0).z - 1.0).abs() < 1e-2);
+        assert!(ndc(&moved, 9.0).z < -1.0);
+    }
 
     #[test]
     fn a_point_in_front_of_the_camera_projects_inside_the_view() {

@@ -37,6 +37,8 @@ pub use audio_events::Riding as AudioRiding;
 pub use physics::prop_dynamics::{PropAudioSample, PropAudioType};
 mod animation_pose;
 mod camera;
+/// skate_vita (Phase 5 C4): the challenge host slot.
+pub mod challenges;
 mod career_stats;
 pub mod catalog_shapes;
 // The living world's items the physics names, and stand-ins for upstream's diagnostics and mod hooks.
@@ -48,6 +50,7 @@ mod trace_all;
 pub mod collision_window;
 mod custom_difficulty;
 mod customiser;
+pub use customiser::character_profile;
 mod dynamics;
 mod difficulty;
 mod graph_host;
@@ -64,6 +67,7 @@ pub mod park_file;
 mod skate_world;
 mod skater_animation;
 mod transform;
+mod trigger_volumes;
 
 /// Which `madd` arithmetic this build uses.
 pub fn arithmetic() -> &'static str {
@@ -94,7 +98,7 @@ pub fn profile_take() -> Vec<(&'static str, u64, u64)> {
 pub use physics::live;
 pub use physics::live::ManualView;
 /// The living world's settings and the cars the renderer draws.
-pub use living_world::{CarPose, KindSetting, LivingWorldSettings};
+pub use living_world::{CarPose, KindSetting, LivingWorldSettings, FTL_PEDS_SHARE};
 pub use living_world::npc_skaters::NpcPose;
 pub use living_world::peds::{HandPropPose, PedPose};
 pub use session_marker::{AUDIO_DENIED, AUDIO_OPEN, AUDIO_RETURN, AUDIO_SET, DissolveNoise, MarkerView};

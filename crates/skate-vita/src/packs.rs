@@ -12,7 +12,7 @@ pub const FALLBACK: &str = "ux0:data/SKATEVITA/assets";
 
 /// Selectable worlds: the procedural Course, then the baked parks.
 /// Selectable worlds: the Course, the seven parks, then the three campaign districts.
-pub const WORLDS: [&str; 11] = [
+pub const WORLDS: [&str; 18] = [
     "Course",
     "StartPark",
     "MegaPark",
@@ -24,7 +24,25 @@ pub const WORLDS: [&str; 11] = [
     "Industrial",
     "University",
     "DownTown",
+    // The owner's DLC maps (Phase 5 CD), park-sized: listed only when their `map_<name>.pak` is on the card ([`on_card`]).
+    "Zen",
+    "BackLotParkDLC",
+    "DownTownSkateParkNightDLC",
+    "MaloofMoneyCupDLC",
+    "DLC_DW_MegaCompund",
+    "AGPark",
+    "SanitariumDLC",
 ];
+/// The DLC maps among [`WORLDS`] (Zen Plaza, Back Lot Park, Downtown Night Park, Maloof Money Cup 2010 NYC, Danny Way's Hawaiian Dream).
+pub const DLC_WORLDS: [&str; 7] = ["Zen", "BackLotParkDLC", "DownTownSkateParkNightDLC", "MaloofMoneyCupDLC", "DLC_DW_MegaCompund", "AGPark", "SanitariumDLC"];
+
+/// A world the player can go to: the disc's always (as before), a DLC map only with its pack on the card.
+pub fn on_card(name: &str) -> bool {
+    // Hawaiian Dream, AGPark and the Sanitarium (294k-500k collision triangles) are streamed districts: their
+    // `district_<name>.pak` is what puts them on the card (loaded whole, Hawaiian Dream needed a 139 MiB heap).
+    !DLC_WORLDS.contains(&name) || Path::new(DIR).join(format!("map_{name}.pak")).is_file() || Path::new(DIR).join(format!("district_{name}.pak")).is_file()
+}
+
 /// How many of `WORLDS` are the Course and the parks (the rest are districts; the soak build cycles through them).
 #[cfg_attr(not(feature = "soak"), allow(dead_code))]
 pub const PARKS: usize = 8;
@@ -107,6 +125,11 @@ pub fn mount() -> &'static str {
     if let Err(e) = add("living.pak") {
         println!("{DIR}/living.pak: {e}; no traffic");
     }
+    // The worlds' water surfaces (optional).
+    if let Err(e) = add("water.pak") {
+        println!("{DIR}/water.pak: {e}; no water");
+    }
+    // The career and challenge data (career.pak) is mounted by the main thread at boot (career.rs), before this.
     // The original HUD is optional: without ui.pak the basic HUD is drawn.
     match add("ui.pak") {
         Ok(()) => UI.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -295,7 +318,7 @@ pub fn mount_selected(
 }
 
 /// The districts: their collision is streamed in windows around the skater.
-pub const DISTRICTS: [&str; 3] = ["Industrial", "University", "DownTown"];
+pub const DISTRICTS: [&str; 6] = ["Industrial", "University", "DownTown", "DLC_DW_MegaCompund", "AGPark", "SanitariumDLC"];
 /// The streamed collision window: half side and rebuild distance in metres (collision
 /// bit-identical to the whole world from a 56 m margin). 60 / 8 since the retail audio (was
 /// 100 / 25): windows of up to 187k triangles (23 MB) did not fit the heap beside it (80 m still
@@ -331,9 +354,16 @@ pub fn clear_district() {
 /// back: 64,000 holds most of its windows, and a window that finds no set waits for one.
 fn window_sets(name: &str) -> &'static [usize] {
     match name {
-        "Industrial" => &[60_000; 3],
-        "University" => &[78_000, 78_000, 64_000],
-        _ => &[67_000; 3],
+        // A window holds two places when the deck and the skater are apart, or ahead of them at speed: 78,012 triangles in
+        // University (Follow the Leader 3, at 165, -187), where a set of 78,000 cost a fresh 16 MB. So the two large sets
+        // have some more; no more in all than the 220,000 known to fit.
+        "Industrial" => &[64_000, 64_000, 60_000],
+        "University" => &[82_000, 82_000, 56_000],
+        // The DLC maps are denser: windows of 60 m peak at 89,226 (Compound), 107,136 (AGPark) and 123,863 (Sanitarium)
+        // triangles, p95 at 75,204 / 49,130 / 74,404. Sets for the common windows; a rarer bigger one asks for its own
+        // (or waits for the old window to stay, `NO_ROOM`).
+        "DLC_DW_MegaCompund" | "AGPark" | "SanitariumDLC" => &[78_000, 78_000, 64_000],
+        _ => &[70_000, 70_000, 64_000],
     }
 }
 
@@ -439,12 +469,16 @@ pub fn load_park(name: &str) -> Result<(skate_data::skate_map::SkateMap, Render,
         skate_sim::collision_window::configure_reserve_scope(|reserve| crate::alloc::in_window_area(|| reserve()));
         // Windows are built on core 0 or 2, whichever is idle, while the simulation keeps
         // ticking on core 1. Core 2 alone (with the retail audio render on it) made builds take
-        // 2.5–5.6 s and stalled the simulation 2.9 s waiting for one. Just below the game
-        // threads' priority, so a build only takes idle time.
+        // 2.5–5.6 s and stalled the simulation 2.9 s waiting for one. Phase 5 C9: above the tile loader (165) and the
+        // bank worker (170), and its card reads go first (`io_gate::urgent`): a race rides through new streets and the
+        // simulation waited 2 to 3 s for windows whose 15 small reads took 120 ms each behind the loaders'.
+        // The render thread runs above it (140, `app::run`): at the render thread's default 160 the build preempted it
+        // for the 80 to 200 ms of every window, a slow frame per build in a race (SLOW_FRAME lines of the 22 Nov rides),
+        // and below the loader threads (160 default, 175 now) it took 0.7 s a window and the simulation waited.
         skate_sim::collision_window::configure_background(Some(|| {
             crate::alloc::tag_thread("window");
             let _ = vita_platform::vita::allow_current_thread_on(&[0, 2]);
-            vita_platform::vita::set_current_thread_priority(170);
+            vita_platform::vita::set_current_thread_priority(150);
         }));
     } else {
         skate_sim::collision_window::configure(0.0, 0.0);

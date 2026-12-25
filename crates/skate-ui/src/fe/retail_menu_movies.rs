@@ -12,6 +12,7 @@ use crate::fe::{
     apt_movie::Movie,
     apt_scene::{Shape, ShapeSource, Shapes},
 };
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,6 +38,16 @@ pub fn image_key(request: &str) -> String {
     path.strip_suffix(".rx2").unwrap_or(path).to_owned()
 }
 
+/// A team logo picker row (manifest `team_logos`): the stable row key, the localized name id and the named image key
+/// of its texture.
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Deserialize)]
+pub struct TeamLogo {
+    pub key: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    pub image: String,
+}
+
 /// What a texture key from `MenuScene` draws: a retail payload in the exported set.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MenuImage<'a> {
@@ -52,6 +63,23 @@ pub fn bitmap_id(movie: &str, bitmap: i32) -> String {
 /// Reads a file of the set by its path relative to the set's root.
 pub type Reader<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, String>;
 
+/// What [`RetailMenuMovies::extend_lean`] added: the movie keys and the texture images (path in the set, size) the
+/// movies draw that the set did not have.
+#[derive(Clone, Debug, Default)]
+pub struct Extension {
+    pub movies: Vec<String>,
+    pub images: Vec<(String, [u32; 2])>,
+}
+
+/// skate_vita (Phase 5 C9): the timing lines of an extension's load (the challenge screens took 3 s on the Vita).
+static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn trace(line: &str) {
+    if TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("EXTEND {line}");
+    }
+}
+
 /// Linked movies plus their sources.
 #[derive(Default)]
 pub struct RetailMenuMovies {
@@ -65,6 +93,8 @@ pub struct RetailMenuMovies {
     retail_images: BTreeMap<String, [u32; 2]>,
     /// Named runtime images (manifest `images`, version 7): image key -> payload path, size.
     named_images: BTreeMap<String, (String, [u32; 2])>,
+    /// The team logo picker's rows in order (manifest `team_logos`; empty for sets exported before them).
+    team_logos: Vec<TeamLogo>,
     /// Linked movies by key.
     pub movies: BTreeMap<String, Movie>,
     pub imports_total: usize,
@@ -75,7 +105,7 @@ pub struct RetailMenuMovies {
     text: Option<crate::fe::apt_text::SharedText>,
 }
 
-fn merged(mut movie: Value, shared: &serde_json::Map<String, Value>) -> Value {
+pub fn merged(mut movie: Value, shared: &serde_json::Map<String, Value>) -> Value {
     if let Some(object) = movie.as_object_mut() {
         for (k, v) in shared {
             object.entry(k.clone()).or_insert_with(|| v.clone());
@@ -121,6 +151,7 @@ impl RetailMenuMovies {
             let size = [image["width"].as_u64().unwrap_or(0) as u32, image["height"].as_u64().unwrap_or(0) as u32];
             out.named_images.insert(image_key(key), (path.to_owned(), size));
         }
+        out.team_logos = serde_json::from_value(manifest["team_logos"].clone()).unwrap_or_default();
         out.relink();
         Ok(out)
     }
@@ -241,6 +272,7 @@ impl RetailMenuMovies {
             let size = [image["width"].as_u64().unwrap_or(0) as u32, image["height"].as_u64().unwrap_or(0) as u32];
             out.named_images.insert(image_key(key), (path.to_owned(), size));
         }
+        out.team_logos = serde_json::from_value(manifest["team_logos"].clone()).unwrap_or_default();
         // The keys to load: the roots and every movie their imports reach.
         let mut queue: Vec<String> = match roots {
             Some(roots) => roots.iter().map(|r| library_key(r)).collect(),
@@ -261,7 +293,9 @@ impl RetailMenuMovies {
                 continue;
             }
             let Some(file) = files.get(&key) else { continue };
+            let t_read = std::time::Instant::now();
             let json = read_json(read, file)?;
+            trace(&format!("read+parse {key}: {:.1} ms", t_read.elapsed().as_secs_f64() * 1e3));
             match shapes_of(&json) {
                 Ok(shapes) => {
                     for t in shapes.values().flatten().filter_map(|s| s.texture.as_ref()) {
@@ -321,6 +355,90 @@ impl RetailMenuMovies {
         Ok(out)
     }
 
+    /// skate_vita (Phase 5 C6, memory): movies added to a lean set after boot, for screens needed only for a while (the
+    /// challenge end dialogs, the sign-up poster, the reward screens: 5.3 MB together). Loads `roots` and what they
+    /// import as [`Self::read_lean`] does, with this set's shared text (no second language table), and adds the linked
+    /// movies the set did not have. Returns what it added, for [`Self::remove_extension`] and the texture upload.
+    pub fn extend_lean(&mut self, read: Reader, roots: &[&str]) -> Result<Extension, String> {
+        let shared = self.text.take().ok_or("only a lean set can be extended")?;
+        TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = self.extend_with(read, roots, &shared);
+        TRACE.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.text = Some(shared);
+        result
+    }
+
+    fn extend_with(&mut self, read: Reader, roots: &[&str], shared: &crate::fe::apt_text::SharedText) -> Result<Extension, String> {
+        let known = self.movies.keys().cloned().collect();
+        let prepared = prepare_extension(read, roots, shared, &known)?;
+        Ok(self.install_extension(prepared))
+    }
+
+    /// skate_vita (Phase 5 C9): the first half of an extension for a worker thread: the shared text taken out of the
+    /// set (back with [`Self::finish_extend`]) and the movie keys the set has. `Err` when the set is not lean or an
+    /// extension is already being prepared.
+    pub fn begin_extend(&mut self) -> Result<ExtendJob, String> {
+        let shared = self.text.take().ok_or("only a lean set can be extended (or one is being prepared)")?;
+        Ok(ExtendJob { shared, known: self.movies.keys().cloned().collect() })
+    }
+
+    /// The second half, on the thread that owns the set: puts the shared text back and adds the prepared movies.
+    pub fn finish_extend(&mut self, done: ExtendDone) -> Result<Extension, String> {
+        self.text = Some(done.shared);
+        Ok(self.install_extension(done.prepared?))
+    }
+
+    fn install_extension(&mut self, prepared: Prepared) -> Extension {
+        let Prepared { linked, shapes, images, failures } = prepared;
+        let mut added = Extension::default();
+        for (key, movie) in linked {
+            if self.movies.contains_key(&key) {
+                continue;
+            }
+            self.movies.insert(key.clone(), movie);
+            added.movies.push(key);
+        }
+        for (key, shapes) in shapes {
+            if added.movies.contains(&key) {
+                self.shapes.insert(key, shapes);
+            }
+        }
+        for (path, size) in images {
+            if !self.retail_images.contains_key(&path) {
+                self.retail_images.insert(path.clone(), size);
+                added.images.push((path, size));
+            }
+        }
+        self.failures.extend(failures);
+        added
+    }
+
+    /// Takes back what [`Self::extend_lean`] added (the movies, their shapes and the images they named).
+    pub fn remove_extension(&mut self, added: &Extension) {
+        for key in &added.movies {
+            self.movies.remove(key);
+            self.shapes.remove(key);
+        }
+        for (path, _) in &added.images {
+            self.retail_images.remove(path);
+        }
+    }
+
+    /// Phase 5 C11f: the team logo picker's rows (key and the name of the texture, the asset name the movie loads).
+    pub fn team_logo_rows(&self) -> Vec<skate_core::team::LogoRow> {
+        self.team_logos.iter()
+            .map(|l| skate_core::team::LogoRow { key: l.key.clone(), asset: l.image.rsplit('/').next().unwrap_or(&l.image).to_owned() })
+            .collect()
+    }
+
+    /// The named image an asset name resolves to (`LoadAssetByName` / `LoadAsset` / `LoadTeamLogo` with a texture's
+    /// name, as the team logos): the key whose last path part is that name.
+    pub fn asset_image_key(&self, name: &str) -> Option<&str> {
+        let want = image_key(name);
+        let tail = format!("/{want}");
+        self.named_images.keys().find(|k| **k == want || k.ends_with(&tail)).map(String::as_str)
+    }
+
     /// Whether a runtime image exists.
     pub fn has_named_image(&self, name: &str) -> bool {
         self.named_images.contains_key(&image_key(name))
@@ -366,7 +484,7 @@ fn shapes_of(json: &Value) -> Result<Shapes, String> {
     if json["shapes"].is_null() {
         return Ok(Shapes::new());
     }
-    let shapes: Shapes = serde_json::from_value(json["shapes"].clone()).map_err(|e| format!("menu shapes: {e}"))?;
+    let shapes: Shapes = Shapes::deserialize(&json["shapes"]).map_err(|e| format!("menu shapes: {e}"))?;
     for unit in shapes.values().flatten() {
         if unit.fill.textured() && (unit.texture.is_none() || unit.bitmap.is_none()) {
             return Err("menu shape textured unit without its bitmap".into());
@@ -449,4 +567,136 @@ mod memory_tests {
         let after = resident_kib();
         eprintln!("LEAN_PAUSE {} movies: +{} KiB resident; {:?}", set.movies.len(), after.saturating_sub(before), set.movies.keys().collect::<Vec<_>>());
     }
+}
+
+/// What [`RetailMenuMovies::begin_extend`] hands a worker thread.
+pub struct ExtendJob {
+    shared: crate::fe::apt_text::SharedText,
+    known: std::collections::BTreeSet<String>,
+}
+
+/// What the worker hands back to [`RetailMenuMovies::finish_extend`].
+pub struct ExtendDone {
+    shared: crate::fe::apt_text::SharedText,
+    prepared: Result<Prepared, String>,
+}
+
+impl ExtendJob {
+    /// Loads and links `roots` and what they import (the long part: reads, parsing, shapes).
+    pub fn run(self, read: Reader, roots: &[&str]) -> ExtendDone {
+        TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let prepared = prepare_extension(read, roots, &self.shared, &self.known);
+        TRACE.store(false, std::sync::atomic::Ordering::Relaxed);
+        ExtendDone { shared: self.shared, prepared }
+    }
+}
+
+/// Linked movies, their shapes, the images they name and the failures of an extension, not yet in a set.
+pub struct Prepared {
+    linked: Vec<(String, Movie)>,
+    shapes: BTreeMap<String, Shapes>,
+    images: BTreeMap<String, [u32; 2]>,
+    failures: BTreeMap<String, String>,
+}
+
+/// The set's movie files by key: the manifest once, without its image and file lists (nearly all of its 1.3 MB, a tree
+/// for each of the twelve roots before).
+fn movie_files(read: Reader) -> Result<BTreeMap<String, String>, String> {
+    let manifest = crate::hud_imports::slim(&read("manifest.json")?, &["images", "files"]).map_err(|e| format!("manifest.json: {e}"))?;
+    let mut files = BTreeMap::new();
+    for (key, file) in manifest.get("movies").and_then(Value::as_object).ok_or("menu movie list missing")? {
+        let file = file.as_str().ok_or("menu movie file missing")?;
+        if file.contains("..") {
+            return Err(format!("menu movie path escapes its folder: {file}"));
+        }
+        files.insert(library_key(key), file.to_owned());
+    }
+    Ok(files)
+}
+
+/// [`prepare_group`] one root at a time (Phase 5 CN2, memory): the movies a root imports are loaded and linked, then
+/// dropped, before the next root's. All twelve at once held every library next to every linked movie (17 MB of small
+/// blocks at the peak on the Vita's full heap); a root alone peaks near a third of that. Shared imports are loaded
+/// again by each root that has them (the load takes longer, on a worker).
+fn prepare_extension(read: Reader, roots: &[&str], shared: &crate::fe::apt_text::SharedText,
+                     known: &std::collections::BTreeSet<String>) -> Result<Prepared, String> {
+    let mut known = known.clone();
+    let mut all = Prepared { linked: Vec::new(), shapes: BTreeMap::new(), images: BTreeMap::new(), failures: BTreeMap::new() };
+    let t_manifest = std::time::Instant::now();
+    let files = movie_files(read)?;
+    trace(&format!("manifest {:.1} ms", t_manifest.elapsed().as_secs_f64() * 1e3));
+    for root in roots {
+        let part = prepare_group(read, &files, &[root], shared, &known)?;
+        known.extend(part.linked.iter().map(|(k, _)| k.clone()));
+        all.linked.extend(part.linked);
+        all.shapes.extend(part.shapes);
+        all.images.extend(part.images);
+        all.failures.extend(part.failures);
+    }
+    Ok(all)
+}
+
+fn prepare_group(read: Reader, files: &BTreeMap<String, String>, roots: &[&str], shared: &crate::fe::apt_text::SharedText,
+                 known: &std::collections::BTreeSet<String>) -> Result<Prepared, String> {
+    let mut queue: Vec<String> = roots.iter().map(|r| library_key(r)).collect();
+    let (mut images, mut shapes_new, mut failures) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut decls, mut libraries) = (BTreeMap::new(), BTreeMap::new());
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(key) = queue.pop() {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(file) = files.get(&key) else { continue };
+        let json = read_json(read, file)?;
+        match shapes_of(&json) {
+            Ok(shapes) => {
+                for t in shapes.values().flatten().filter_map(|s| s.texture.as_ref()) {
+                    images.insert(t.rgba.clone(), [t.width, t.height]);
+                }
+                shapes_new.insert(key.clone(), shapes);
+            }
+            Err(e) => {
+                failures.insert(key.clone(), e);
+                continue;
+            }
+        }
+        match MovieDecl::from_json(&json) {
+            Ok(decl) => {
+                queue.extend(decl.imports.iter().map(|i| library_key(&i.file)));
+                decls.insert(key.clone(), decl);
+            }
+            Err(e) => {
+                failures.insert(key.clone(), e);
+                continue;
+            }
+        }
+        let t_load = std::time::Instant::now();
+        let loaded = Movie::load_shared(&json, shared);
+        trace(&format!("load_shared {key}: {:.1} ms", t_load.elapsed().as_secs_f64() * 1e3));
+        match loaded {
+            Ok(movie) => {
+                libraries.insert(key.clone(), movie);
+            }
+            Err(e) => {
+                failures.insert(key.clone(), e);
+            }
+        }
+    }
+    let t_link = std::time::Instant::now();
+    let mut linked = Vec::new();
+    for (key, decl) in &decls {
+        let resolution = resolve(key, decl.clone(), &mut decls.clone());
+        if failures.contains_key(key) || known.contains(key) {
+            continue;
+        }
+        let Some(mut movie) = libraries.get(key).cloned() else { continue };
+        match movie.link_imports(key, &resolution, &libraries) {
+            Ok(_) => linked.push((key.clone(), movie)),
+            Err(e) => {
+                failures.insert(key.clone(), e);
+            }
+        }
+    }
+    trace(&format!("link {:.1} ms", t_link.elapsed().as_secs_f64() * 1e3));
+    Ok(Prepared { linked, shapes: shapes_new, images, failures })
 }

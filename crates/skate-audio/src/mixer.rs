@@ -193,9 +193,7 @@ impl Voice {
         if !self.env.silent() {
             let mut mono = [0.0f32; BLOCK];
             for c in src.iter().take(channels.min(5)) {
-                for (m, x) in mono.iter_mut().zip(c.iter()) {
-                    *m += x;
-                }
+                skate_audio_fma::mix::add(&mut mono, c);
             }
             self.env.add(&mono, &mut buses.env_in[..]);
         }
@@ -281,9 +279,7 @@ impl Voice {
             {
                 let mut mono = [0.0f32; BLOCK];
                 for c in src.iter().take(channels.min(5)) {
-                    for (m, x) in mono.iter_mut().zip(c.iter()) {
-                        *m += x;
-                    }
+                    skate_audio_fma::mix::add(&mut mono, c);
                 }
                 stream.echo.add(&mono, &mut echo.input[..]);
             }
@@ -314,9 +310,7 @@ impl Voice {
                 if !self.fx_send.silent() {
                     let mut mono = [0.0f32; BLOCK];
                     for c in src.iter().take(channels.min(5)) {
-                        for (m, x) in mono.iter_mut().zip(c.iter()) {
-                            *m += x;
-                        }
+                        skate_audio_fma::mix::add(&mut mono, c);
                     }
                     self.fx_send.add(&mono, &mut buses.flange_in[r][..]);
                 }
@@ -331,9 +325,7 @@ impl Voice {
         // Our own user volume of the voice's group (1 = retail level), after the retail graph.
         if user != 1.0 {
             for ch in six.iter_mut() {
-                for x in ch.iter_mut() {
-                    *x *= user;
-                }
+                skate_audio_fma::mix::scale(ch, user);
             }
         }
         let mode = match self.state {
@@ -344,9 +336,7 @@ impl Voice {
         if !self.owner_env.silent() {
             let mut mono = [0.0f32; BLOCK];
             for c in six.iter().take(5) {
-                for (m, x) in mono.iter_mut().zip(c.iter()) {
-                    *m += x;
-                }
+                skate_audio_fma::mix::add(&mut mono, c);
             }
             self.owner_env.add(&mono, &mut buses.env_in[..]);
         }

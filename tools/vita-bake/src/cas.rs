@@ -211,8 +211,16 @@ pub fn bake(install: &Path, out: &Path) -> Result<(), String> {
         }
         Err(e) => println!("  no thumbnails ({}: {e}); run tools/cas_thumbs.py first for Slappy's pictures", thumbs.display()),
     }
-    files.push(File { path: "cas/vault.json".into(), bytes: serde_json::to_vec(&vault(&native)?).map_err(|e| e.to_string())? });
-    files.push(File { path: "cas/rules.bin".into(), bytes: rules(&read_json(&assets.join(DIR).join("sets").join(set).join("catalog.json"))?, &native)? });
+    let mut vault = vault(&native)?;
+    // The clothing unlocks the DLC packages grant (their `.unlock` files, setup's `private/dlc-unlocks.json`): the shop opens their items.
+    let dlc_unlocks: Vec<Value> = read_json(&assets.join("private/dlc-unlocks.json"))
+        .ok()
+        .map(|v| v["unlocks"].as_array().into_iter().flatten().filter(|u| u["kind"] == "CLOTHING_UNLOCK").map(|u| u["name"].clone()).collect())
+        .unwrap_or_default();
+    println!("  dlc clothing unlocks: {dlc_unlocks:?}");
+    vault["dlc_unlocks"] = Value::Array(dlc_unlocks);
+    files.push(File { path: "cas/vault.json".into(), bytes: serde_json::to_vec(&vault).map_err(|e| e.to_string())? });
+    files.push(File { path: "cas/rules.bin".into(), bytes: rules(&read_json(&assets.join(DIR).join("sets").join(set).join("catalog.json"))?, &native, &library)? });
 
     let slim = json!({
         "version": 1,
@@ -385,7 +393,7 @@ fn vault(native: &Value) -> Result<Value, String> {
     Ok(json!({"zones": zones, "morphs": morphs, "presets": presets, "cameras": cameras, "bodies": bodies, "postures": postures, "hidden_unlocks": hidden, "tattoo_categories": tattoo_categories, "stamp_zones": stamp_zones}))
 }
 
-fn rules(catalog: &Value, native: &Value) -> Result<Vec<u8>, String> {
+fn rules(catalog: &Value, native: &Value, library: &Value) -> Result<Vec<u8>, String> {
     use skate_core::skater_record::{Item, Slot};
     let id = |text: &str| u64::from_str_radix(text, 16).map_err(|e| format!("id {text}: {e}"));
     let mut rows = Vec::new();
@@ -401,6 +409,10 @@ fn rules(catalog: &Value, native: &Value) -> Result<Vec<u8>, String> {
             for variant in groups.first().and_then(|g| g.as_array()).into_iter().flatten() {
                 let material = variant["id"].as_str().ok_or("a variant without an id")?;
                 let flags = catalog["materials"][material]["flags"].as_object().ok_or_else(|| format!("material {material} has no flags"))?;
+                // A DLC row only when its files are in the library (the packages the owner has): the others stay out of the shop.
+                if flags.get("cas.DlcID").and_then(Value::as_str).is_some_and(|d| !d.is_empty()) && library["materials"].get(material).is_none() {
+                    continue;
+                }
                 let mut fields: BTreeMap<String, String> = BTreeMap::new();
                 for (key, value) in flags.iter().chain(model["flags"].as_object().ok_or("a model without flags")?) {
                     if let (Some(k), Some(v)) = (key.strip_prefix("cas."), value.as_str()) {

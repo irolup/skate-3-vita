@@ -82,6 +82,13 @@ impl AirTrajectoryRuntime {
         self.prop_rails = props;
         self.car_rails = cars;
     }
+    /// The physics' static rails when they are not the ones bound (a skate.Park edit replaced them).
+    pub fn follow_grind_world(&mut self, provider: &Arc<StaticProvider>) {
+        if self.grind_world.as_ref().is_some_and(|bound| !Arc::ptr_eq(bound, provider)) {
+            self.grind_world = Some(Arc::clone(provider));
+        }
+    }
+
     pub fn bind_grind_world(&mut self, provider: Arc<StaticProvider>) {
         self.grind_world = Some(provider);
         self.nearby_grinds.clear();

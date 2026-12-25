@@ -1,26 +1,48 @@
 //! skate vita renderer on vitaGL. vitaGL owns the display; there is
 //! no SDL. The pure parts (projection, the Course mesh) build and are tested on the
 //! desktop; the GL parts are Vita-only.
+pub mod cast;
 pub mod course;
 pub mod math;
+pub mod ripple;
 pub mod spans;
 #[cfg(target_os = "vita")]
 pub mod apt;
 #[cfg(target_os = "vita")]
 pub mod district;
 #[cfg(target_os = "vita")]
+pub mod focus;
+#[cfg(target_os = "vita")]
 mod gl;
 #[cfg(target_os = "vita")]
 pub mod scene;
 #[cfg(target_os = "vita")]
+mod shadow;
+#[cfg(target_os = "vita")]
 pub mod ui;
 #[cfg(target_os = "vita")]
 pub mod vgl;
+#[cfg(target_os = "vita")]
+pub mod video;
+#[cfg(target_os = "vita")]
+mod water;
 
 /// MAIN memory vitaGL leaves free for everything else. 16 MiB left 10-14 MiB that nothing took (kernel's free size in
 /// DownTown, loading and playing): 6 went to the heap, which leaves 4-8.
 #[cfg(target_os = "vita")]
 const RAM_THRESHOLD: i32 = 10 * 1024 * 1024;
+
+/// vitaGL has tried the two ur0: places by now; some consoles keep the shader compiler in ux0:data. Does nothing when it is loaded. After vitaGL's init, not before: vitaShaRK
+/// takes its allocators at the first load, and vitaGL's fall back to the GPU pools when the heap is full.
+#[cfg(target_os = "vita")]
+fn find_shader_compiler() {
+    let result = unsafe { vgl::shark_init(c"ux0:data/libshacccg.suprx".as_ptr()) };
+    if result < 0 {
+        println!("shader compiler: libshacccg.suprx not loaded from ur0:data, ur0:data/external or ux0:data ({result:#010x})");
+    } else {
+        println!("shader compiler: loaded");
+    }
+}
 
 /// Initializes vitaGL (960 × 544, no MSAA, vsync on). Call once before anything else.
 #[cfg(target_os = "vita")]
@@ -31,6 +53,28 @@ pub fn init() {
         if vglInitExtended(0, math::WIDTH, math::HEIGHT, RAM_THRESHOLD, SCE_GXM_MULTISAMPLE_NONE) != GL_FALSE {
             println!("vglInitExtended: fell back to a smaller framebuffer than {}x{}", math::WIDTH, math::HEIGHT);
         }
+        find_shader_compiler();
+        vglWaitVblankStart(GL_TRUE);
+        glViewport(0, 0, math::WIDTH, math::HEIGHT);
+    }
+}
+
+/// vitaGL's `SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE` (source/utils/mem_utils.h): the common dialogs' whole memory.
+#[cfg(target_os = "vita")]
+const CDIALOG_MEM_SIZE: i32 = 0x8C6000;
+
+/// [`init`] with `phycont_bytes` of physically contiguous memory left free (vitaGL otherwise takes all of it): what the
+/// hardware video decoder's blocks come from (Phase 5 C11f).
+#[cfg(target_os = "vita")]
+pub fn init_leaving_phycont(phycont_bytes: i32) {
+    use vgl::*;
+    unsafe {
+        // The common dialogs' memory (the system keyboard) stays the system's, as `vglInitExtended` leaves it: a threshold of
+        // 0 there made vitaGL take it all and every keyboard failed with 0x800204c4 (device, 27 Nov).
+        if vglInitWithCustomThreshold(0, math::WIDTH, math::HEIGHT, RAM_THRESHOLD, 0, phycont_bytes, CDIALOG_MEM_SIZE, SCE_GXM_MULTISAMPLE_NONE) != GL_FALSE {
+            println!("vglInitWithCustomThreshold: fell back to a smaller framebuffer than {}x{}", math::WIDTH, math::HEIGHT);
+        }
+        find_shader_compiler();
         vglWaitVblankStart(GL_TRUE);
         glViewport(0, 0, math::WIDTH, math::HEIGHT);
     }

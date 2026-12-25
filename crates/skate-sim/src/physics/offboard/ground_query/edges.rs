@@ -1,5 +1,6 @@
 use skate_core::madd::Madd as _;
 use super::{Bounds, EdgeBody, PrimaryEdges, Scene, Segment, transform};
+use skate_core::math::Vector3;
 use skate_core::player::offboard::ground_query::{Edge, EdgeSearch, Frame};
 fn append(output: &mut Vec<Edge>, segments: impl IntoIterator<Item = Segment>, frame: Frame, query: Bounds) {
     for segment in segments {
@@ -30,6 +31,11 @@ pub(super) fn candidates(scene: &Scene<'_>, search: &EdgeSearch) -> Vec<Edge> {
     let mut output = Vec::with_capacity(40);
     append(&mut output, scene.static_edges.iter().copied(), Frame::IDENTITY, query);
     append(&mut output, scene.static_metadata.iter().map(|s| Segment { edge: Edge { start: s.start, end: s.end }, local_bounds: Bounds { min: s.local_bounds.min, max: s.local_bounds.max } }), Frame::IDENTITY, query);
+    if let Some(rails) = &scene.rails {
+        let v = |p: Vector3| [p.x, p.y, p.z];
+        let edge = |(a, b): ([f32; 3], [f32; 3])| Edge { start: Vector3::new(a[0], a[1], a[2]), end: Vector3::new(b[0], b[1], b[2]) };
+        output.extend(rails.beyond_map(v(query.min), v(query.max), 40 - output.len()).into_iter().map(edge));
+    }
     match &scene.primary_edges {
         PrimaryEdges::Normal { dynamic, vehicles } => {
             let center = transform::scale(transform::add(query.min, query.max), 0.5);

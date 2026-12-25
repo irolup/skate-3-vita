@@ -96,7 +96,7 @@ struct Bindings<'a> {
     natives: &'a mut dyn StageNatives,
 }
 
-fn new_clip(vm: &mut Vm, parent: usize, name: &str) -> Result<usize, String> {
+pub(crate) fn new_clip(vm: &mut Vm, parent: usize, name: &str) -> Result<usize, String> {
     let id = vm.object(ObjectKind::Native("movie:empty".into()));
     let root = vm.get(parent, "_root");
     vm.set(id, "_root", if root == Value::Undefined { Value::Object(parent) } else { root })?;
@@ -194,6 +194,24 @@ impl Bindings<'_> {
                     Some(Value::Object(o)) => Some(*o),
                     _ => None,
                 };
+                // Into a createEmptyMovieClip clip under a movie's clip: it joins that movie's display tree first,
+                // with any empty clips between it and the movie.
+                if self.level_of(object).is_none() {
+                    let mut chain = Vec::new();
+                    let mut current = object;
+                    while let Some(&(parent, depth)) = self.state.dynamic.get(&current).filter(|_| chain.len() < 32) {
+                        chain.push((current, parent, depth));
+                        if self.level_of(parent).is_some() {
+                            break;
+                        }
+                        current = parent;
+                    }
+                    if let Some(level) = chain.last().and_then(|(_, parent, _)| self.level_of(*parent)) {
+                        for (clip, parent, depth) in chain.into_iter().rev() {
+                            self.state.levels[level].movie.adopt_empty(vm, clip, parent, depth)?;
+                        }
+                    }
+                }
                 if let Some(level) = self.level_of(object) {
                     let movie = &mut self.state.levels[level].movie;
                     let before = movie.immediate.len();
@@ -232,7 +250,24 @@ impl Bindings<'_> {
             _ => {}
         }
         if let Some(level) = self.level_of(object) {
+            let before = self.state.levels[level].movie.immediate.len();
             if self.state.levels[level].movie.method(vm, object, method, args)? {
+                // A script's goto places its frame's clips now, and their class constructors run before it returns (retail
+                // sub_82E5A9E0 calls the constructor from the placement itself): the next line of the script finds them
+                // built (mags_promo's SetState jumps, then calls LoadAsset on the image component the jump placed).
+                if matches!(method, "gotoAndPlay" | "gotoAndStop") {
+                    let movie = &mut self.state.levels[level].movie;
+                    let queued: Vec<Pending> = movie.immediate.drain(before.min(movie.immediate.len())..).collect();
+                    let (ctors, rest): (Vec<Pending>, Vec<Pending>) = queued.into_iter().partition(|p| p.event == CLASS_CONSTRUCTOR);
+                    movie.immediate.extend(rest);
+                    let ctors: Vec<(usize, usize)> = ctors
+                        .iter()
+                        .filter_map(|p| Some((p.object, *movie.classes.get(&movie.instances.get(&p.object)?.character)?)))
+                        .collect();
+                    for (clip, class) in ctors {
+                        vm.call_function(class, clip, vec![], self)?;
+                    }
+                }
                 return Ok(Some(Value::Undefined));
             }
         }
@@ -240,7 +275,7 @@ impl Bindings<'_> {
     }
     /// Removes a movie loaded into `target`, if any (unload queued like a removal).
     fn unload_into(&mut self, vm: &mut Vm, target: usize) {
-        // A load still queued for this clip is cancelled: a screen opened and closed in one frame (the Challenge Map
+        // A load still queued for this clip is canceled: a screen opened and closed in one frame (the Challenge Map
         // teleport reveals the pause menu and closes it at once) otherwise loaded into the dead holder on the next
         // update and stayed rooted forever (laptop session 2026-10-18: four teleports, then the object budget).
         self.state.loads.retain(|l| l.target != target);
@@ -260,7 +295,7 @@ impl Bindings<'_> {
 
 impl Host for Bindings<'_> {
     fn property_changed(&mut self, vm: &mut Vm, object: usize, key: &str) -> Result<(), String> {
-        // Same as the HUD host: a new text or autosize re-localises and re-measures the field.
+        // Same as the HUD host: a new text or autosize re-localizes and re-measures the field.
         if key.eq_ignore_ascii_case("_x") || key.eq_ignore_ascii_case("_y") {
             if let Some(level) = self.level_of(object) {
                 self.state.levels[level].movie.script_moved.insert(object);
@@ -662,6 +697,7 @@ impl Stage {
                 continue;
             }
             let Some(movie) = source.movie(&load.key) else {
+                println!("APT stage: no movie {} for a loadClip (keys are case sensitive)", load.key);
                 self.notify(load.loader, "onLoadError", vec![Value::Object(load.target)], natives)?;
                 continue;
             };
@@ -1126,7 +1162,7 @@ mod tests {
         let types: Vec<String> = game.settings.rows.iter().map(|id| format!("{id}:{:?}", registry.data().setting(id).map(|s| s.widget))).collect();
         assert_eq!(rows, game.settings.rows.len(), "{types:?}");
         let draws = stage.draw(|key, movie| set.scene(key, movie)).unwrap();
-        // Text takes the colour the rows' SetState script sets (`textColor`): the row states' colours appear, not only
+        // Text takes the color the rows' SetState script sets (`textColor`): the row states' colors appear, not only
         // the fields' authored ones (on 0x70BBFF, off 0x385570, selected value 0x37A5FF).
         let script_colours = [0x385570u32, 0x37A5FF];
         let rgb = |d: &crate::fe::apt_scene::Draw| ((d.multiply[0] * 255.).round() as u32) << 16 | ((d.multiply[1] * 255.).round() as u32) << 8 | (d.multiply[2] * 255.).round() as u32;
@@ -1341,5 +1377,87 @@ mod tests {
         }
         eprintln!("after close: {:?}", game.calls);
         assert!(game.calls.iter().any(|c| c == "Game.OnScreenOutroComplete(600)"), "{:?}", game.calls);
+    }
+
+    /// The won race's results table (endchallengeoptions, template 33): the table control builds one row clip per
+    /// racer from the Results natives (laptop race-results5: the panel showed no rows). Data-gated.
+    #[test]
+    fn retail_end_dialog_results_table_builds_its_rows() {
+        use skate_core::challenges::results::{race_results, ResultsRules, Standing};
+        let Some(root) = crate::fe::apt_imports::test_menu_set() else {
+            return;
+        };
+        let set = crate::fe::retail_menu_movies::RetailMenuMovies::read(&root).unwrap();
+        let movies = set.movies.clone();
+        if !movies.contains_key("source/screens/hudcomponents/endchallengeoptions") {
+            eprintln!("skipped: menu set without endchallengeoptions");
+            return;
+        }
+        let assets = crate::fe::apt_imports::main_checkout().join("assets");
+        let (data, loaded) = crate::fe::retail_menus::read(&assets);
+        if !loaded {
+            eprintln!("skipped: no menu tables");
+            return;
+        }
+        let registry = crate::fe::retail_menus::RetailMenus::new(data, true).registry;
+        let context = skate_core::menus::MenuContext::new("FreePlay");
+        let language = movies.get("source/screens/main/core_menu").map(|m| m.text_assets.language.clone()).unwrap_or_default();
+        let mut game = crate::fe::crossbar_host::FrontEnd::new(&registry, &context, &language);
+        let racer = |id: u32, name: &str, local: bool, finish: f32| Standing { id, name: name.into(), local, finish: Some(finish), eta: 0.0 };
+        let standings = [racer(0, "Player", true, 70.5), racer(1, "Chris Haslam", false, 71.2), racer(2, "Andrew Reynolds", false, 72.0), racer(3, "Dan Drehobl", false, 74.9)];
+        let view = race_results(&standings, 75.0, false, 1, &ResultsRules::default());
+        let mut dialog = skate_core::challenges::end_dialog::EndDialog::default();
+        dialog.passed = true;
+        game.end_dialog = Some(crate::fe::end_dialog_host::EndDialogHost { dialog, title: None, results: Some(view), team_results: None, imperial: false });
+        let mut stage = Stage::new(&game).unwrap();
+        stage.load_root("source/screens/main", &movies, &mut game).unwrap();
+        for _ in 0..4 {
+            stage.update(16.0, &movies, &mut game).unwrap();
+        }
+        stage.call_path("_global.ScreenManager.RegisterTemplate", vec![Value::Text("EndChallengeOptions".into())], &mut game).unwrap();
+        let args = ["source/screens/hudcomponents/endchallengeoptions.swf", "screen", "0", "EndChallengeOptions"].map(|a| Value::Text(a.into())).to_vec();
+        stage.call_path("_global.ScreenManager.OpenScreen", args, &mut game).unwrap();
+        for frame in 0..90 {
+            if let Err(e) = stage.update(16.0, &movies, &mut game) {
+                let traces = stage.take_traces();
+                panic!("frame {frame}: {e}\ncalls: {:?}\ntraces (last 40): {:?}", game.calls, &traces[traces.len().saturating_sub(40)..]);
+            }
+        }
+        eprintln!("game calls: {:?}", game.calls);
+        eprintln!("unhandled: {:?}", stage.unhandled());
+        let traces = stage.take_traces();
+        eprintln!("traces (last 40): {:?}", &traces[traces.len().saturating_sub(40)..]);
+        let level = stage.levels().iter().find(|l| l.key.ends_with("endchallengeoptions")).expect("endchallengeoptions loaded");
+        // Rows are createEmptyMovieClip clips (row_N), cells attachMovie clips (col_N).
+        let clips: Vec<String> = level.movie.instances.keys().map(|c| stage.vm.get(*c, "_name").text()).filter(|n| n.starts_with("row_") || n.starts_with("col_")).collect();
+        eprintln!("table clips: {clips:?}");
+        let texts: Vec<String> = level
+            .movie
+            .instances
+            .keys()
+            .filter_map(|c| match stage.vm.get(*c, "sizingText") {
+                // Update writes each cell's text into its sizing field (and mText.SetTitle).
+                Value::Object(t) => Some(stage.vm.get(t, "text").text()),
+                _ => None,
+            })
+            .collect();
+        eprintln!("cell texts: {texts:?}");
+        assert!(clips.iter().any(|n| n.starts_with("row_")), "no row clips: {clips:?}");
+        assert!(texts.iter().any(|t| t.contains("Chris Haslam")), "no racer name in the cells: {texts:?}");
+        // Header cells (col_N holding an autosized headerText) justify by the clip's _width: it must be the text's.
+        let headers: Vec<(String, f64, f64, f64)> = level
+            .movie
+            .instances
+            .keys()
+            .filter_map(|c| match stage.vm.get(*c, "headerText") {
+                Value::Object(t) => Some((stage.vm.get(t, "text").text(), stage.vm.get(*c, "_width").number(), stage.vm.get(t, "_width").number(), stage.vm.get(*c, "_x").number())),
+                _ => None,
+            })
+            .collect();
+        eprintln!("headers (text, clip _width, text _width, _x): {headers:?}");
+        assert!(!headers.is_empty(), "no header cells");
+        for (text, clip, field, _) in &headers {
+            assert!((clip - field).abs() < 2.0, "header {text}: clip _width {clip} vs its text {field}");
+        }
     }
 }

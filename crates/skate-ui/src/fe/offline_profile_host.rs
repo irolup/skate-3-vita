@@ -4,8 +4,8 @@
 //! the movie's calls from the page data and queues the screen states the C++ posts back (applied by the menu stage
 //! after the call returns).
 //!
-//! skate_vita: no mods, so upstream's `ProfileMods` layers are not taken; the pages stay empty until a career system
-//! fills them (as upstream's without a mod).
+//! skate_vita: no mods, so upstream's `ProfileMods` layers are not taken. The progression page is the career's (Phase
+//! 5 C5: `career_host::CareerHost::profile` fills `data`); the arms below are PR #68's (`06f27a5c`).
 use crate::fe::apt_vm::{Value, Vm};
 use skate_core::offline_profile::{OfflineProfile, ProfileData, ProfileOverall, ProfileRules, StatRow, StatValue};
 
@@ -43,18 +43,41 @@ impl OfflineProfileHost {
             ("Stats", "GetCareerProfileSelectedTab") => Value::Number(self.screen.tab as f64),
             ("Stats", "GetStatsChunk") => rows(vm, &self.data.stats)?,
             ("Stats", "GetPersonalBestChunk") => rows(vm, &self.data.personal_bests)?,
-            ("Progression", "GetOverallCareerData") => overall(vm, &self.data.career)?,
-            ("Progression", "GetOverallChallengeData") => overall(vm, &self.data.challenges)?,
-            // NOT RETAIL YET: no career milestones or summary groups exist in the engine; empty lists hide them.
-            ("Progression", "GetMilestoneDotData" | "GetSummaryGroupData") => Value::Object(vm.array(Vec::new())?),
+            ("Progression", "GetOverallCareerData") => overall(vm, &self.data.career, false)?,
+            ("Progression", "GetOverallChallengeData") => overall(vm, &self.data.challenges, true)?,
+            // Dots: [percent (DOT_DATA_PERCENT 0), boards (DOT_DATA_BOARDS 1)]; summary groups: [milestones
+            // (SUMMARY_GROUP_MILESTONES 0), challenges (_CHALLENGES 1)] (b895 §A).
+            ("Progression", "GetMilestoneDotData") => {
+                let mut dots = Vec::with_capacity(self.data.dots.len());
+                for &(percent, boards) in &self.data.dots {
+                    dots.push(Value::Object(vm.array(vec![Value::Number(percent), Value::Number(boards)])?));
+                }
+                Value::Object(vm.array(dots)?)
+            }
+            ("Progression", "GetSummaryGroupData") => {
+                let mut milestones = Vec::with_capacity(self.data.milestone_rows.len());
+                for r in &self.data.milestone_rows {
+                    let [skater, park, challenge] = r.flags.map(Value::Bool);
+                    milestones.push(Value::Object(vm.array(vec![Value::Text(r.title.clone()), Value::Text(r.icon.clone()),
+                        Value::Number(r.sales), Value::Number(r.threshold), skater, park, challenge, Value::Bool(r.locked)])?));
+                }
+                let mut challenges = Vec::with_capacity(self.data.challenge_rows.len());
+                for r in &self.data.challenge_rows {
+                    challenges.push(Value::Object(vm.array(vec![Value::Text(r.title.clone()), Value::Text(r.icon.clone()),
+                        Value::Number(r.total), Value::Number(r.done), Value::Number(r.killable), Value::Number(r.killed)])?));
+                }
+                let groups = vec![Value::Object(vm.array(milestones)?), Value::Object(vm.array(challenges)?)];
+                Value::Object(vm.array(groups)?)
+            }
             _ => return Ok(None),
         }))
     }
 }
 
-/// [title, icon, current, total] (the movie clamps current to total).
-fn overall(vm: &mut Vm, o: &ProfileOverall) -> Result<Value, String> {
-    let items = vec![Value::Text(o.title.clone()), Value::Text(o.icon.clone()), Value::Number(o.current), Value::Number(o.total)];
+/// Career [title, icon, current, total]; challenges [title, icon, total, current] (b895 §A).
+fn overall(vm: &mut Vm, o: &ProfileOverall, total_first: bool) -> Result<Value, String> {
+    let (a, b) = if total_first { (o.total, o.current) } else { (o.current, o.total) };
+    let items = vec![Value::Text(o.title.clone()), Value::Text(o.icon.clone()), Value::Number(a), Value::Number(b)];
     Ok(Value::Object(vm.array(items)?))
 }
 

@@ -142,9 +142,7 @@ impl EqBuses {
                 bus.eq[1].process(&mut planes, 48000.0);
             }
             for (m, s) in master.iter_mut().zip(input.iter()) {
-                for (a, b) in m.iter_mut().zip(s.iter()) {
-                    *a += b;
-                }
+                skate_audio_fma::mix::add(m, s);
             }
             // Idle: the silent block left the state bit-identical, or the state is only the bias
             // residue (every value under 1e-12, −240 dBFS: some filters circle in a limit cycle

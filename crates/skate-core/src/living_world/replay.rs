@@ -114,7 +114,7 @@ pub fn steer_input(yaw_error: f32, dead_zone_deg: f32, full_deg: f32) -> f32 {
 /// data-driven, retail values by default, a mod may change them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChainConfig {
-    /// Look for other lines whose start node lies within this many metres of the end position
+    /// Look for other lines whose start node lies within this many meters of the end position
     /// (retail 4.0). 0 or less: never chain (the skater fades out at its line end).
     pub radius: f32,
     /// Candidate cap (retail 16).
@@ -183,12 +183,12 @@ pub struct ReplayNode {
     pub flags: u8,
     /// Index into [`ReplayLine::jumps`].
     pub jump: Option<u32>,
-    /// Path width left / right of the line, node bytes `+0x25/+0x26`; metres = byte / 50
+    /// Path width left / right of the line, node bytes `+0x25/+0x26`; meters = byte / 50
     /// ([`WIDTH_SCALE`]). The obstacle avoider reads them ([`super::avoid`]).
     pub width: [u8; 2],
 }
 
-/// Node width byte to metres: `1 / 50` (`sub_82F71580`: 1.0 / `0x8302EE0C`).
+/// Node width byte to meters: `1 / 50` (`sub_82F71580`: 1.0 / `0x8302EE0C`).
 pub const WIDTH_SCALE: f32 = 1.0 / 50.0;
 
 /// A recorded jump / trick slot (`tAIPathNodeExtData`).
@@ -282,6 +282,29 @@ impl LineSource for BTreeMap<[u8; 16], ReplayLine> {
     }
 }
 
+/// A line source whose line search only sees `ids` (sorted): retail's line search `82458968` skips a line the challenge
+/// path filter rejects (`82458860` returns 1) before any other test, so it is neither a candidate nor a fallback; the
+/// valid / invalid split of the fallback is the mask / leg test `82456970` (`BranchContext::valid_lines`). Lookups by id
+/// still see every line, so a skater's current line always resolves.
+pub struct FilteredLines<'a> {
+    pub inner: &'a dyn LineSource,
+    pub ids: &'a [[u8; 16]],
+}
+
+impl LineSource for FilteredLines<'_> {
+    fn line(&self, id: &[u8; 16]) -> Option<&ReplayLine> {
+        self.inner.line(id)
+    }
+    fn for_each_line<'a>(&'a self, f: &mut dyn FnMut(&'a ReplayLine)) {
+        let (inner, ids): (&'a dyn LineSource, &'a [[u8; 16]]) = (self.inner, self.ids);
+        inner.for_each_line(&mut |l| {
+            if ids.binary_search(&l.id).is_ok() {
+                f(l);
+            }
+        });
+    }
+}
+
 /// Decode a node orientation: x, y, z, w with +Z = forward ([data]: the skater quaternion turns
 /// +Z onto the travel direction within 25 deg on 81 % of moving nodes in this order; other
 /// orders and axes score far lower).
@@ -351,7 +374,7 @@ pub fn flip_test(node: &ReplayNode, character: [f32; 4]) -> bool {
 }
 
 /// Shortest-arc slerp of two unit quaternions (x, y, z, w), like [code] `sub_82454B28` (sign
-/// selection by the dot product, normalised lerp when the two are close; the closeness threshold
+/// selection by the dot product, normalized lerp when the two are close; the closeness threshold
 /// is not decoded, 0.9995 here is ours).
 pub fn slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     let mut dot: f32 = (0..4).map(|i| a[i] * b[i]).sum();
@@ -760,7 +783,9 @@ pub fn choose_branch(lines: &dyn LineSource, current: &ReplayLine, node: u32, gr
     let mut best: Option<(usize, i64)> = None;
     let mut candidates: Vec<(&ReplayLine, u32)> = vec![(current, node)];
     for b in &group.branches {
-        if b.target == current.id || ctx.in_use.contains(&b.target) || !ctx.valid(&b.target) {
+        // No in-use skip: `8246BEE0` tests a target only with `82458860` (path-kind filter, 0x200 object overlap; the
+        // recomp trace of b715 has caller lr 8246C0AC), as the line end; the crowd term still counts riders near it.
+        if b.target == current.id || !ctx.valid(&b.target) {
             continue;
         }
         if let Some(l) = lines.line(&b.target) {
@@ -787,12 +812,18 @@ pub fn choose_branch(lines: &dyn LineSource, current: &ReplayLine, node: u32, gr
 
 /// The next line at the end of `current` (8246D3C0 -> 8246C7F8, candidates 82458968 mode 1): docs/hails-additions/26c-living-world-npc-skaters.md#choose-next-line
 pub fn choose_next_line(lines: &dyn LineSource, current: &ReplayLine, ctx: &BranchContext) -> Option<([u8; 16], u32)> {
+    // A simulated skater searches from its body point (`82467FC8`), the replay tier from the node it reached (b701).
+    let end = ctx.body.map_or(current.nodes.last()?.position, |b| b.point);
+    choose_line_from(lines, end, ctx)
+}
+
+/// The line search of `8246C7F8` from a point: a challenge racer's first line from its start slot (research b972 §4:
+/// the valid line starting within the radius with the lowest branch score, else the mode 1 fallback; no random).
+pub fn choose_line_from(lines: &dyn LineSource, end: Vec3, ctx: &BranchContext) -> Option<([u8; 16], u32)> {
     let radius = ctx.chain.radius;
     if !(radius > 0.0) || ctx.chain.max_candidates == 0 {
         return None;
     }
-    // A simulated skater searches from its body point (`82467FC8`), the replay tier from the node it reached (b701).
-    let end = ctx.body.map_or(current.nodes.last()?.position, |b| b.point);
     let r2 = radius * radius;
     let mut candidates: Vec<&ReplayLine> = Vec::new();
     // The fallback's nearest valid and nearest invalid start at any distance (first in order on a tie).
@@ -923,7 +954,7 @@ impl LineCursor {
             c.history[0] = c.phase.map(|phase| PhaseEntry { phase, since: 0, trick: c.trick, trick_since: 0 });
             if let Some(n) = l.nodes.get(node as usize) {
                 // In the air: retail's first update sees the rising edge against the spawn frame.
-                // Riding: a labelled stand-in (retail holds 0 until the first takeoff, which tests
+                // Riding: a labeled stand-in (retail holds 0 until the first takeoff, which tests
                 // the same frames then); off board: nothing latched.
                 c.airborne = node_airborne(n.flags);
                 c.flip = (c.airborne || node_riding(n.flags)) && flip_test(n, node_world_frame(n));

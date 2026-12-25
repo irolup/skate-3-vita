@@ -184,6 +184,10 @@ pub(crate) struct GamePhysics {
     /// skate_vita (Object Dropper): the catalogue items dropped into the world, by scene id (`dropped.rs`), and the
     /// cars' rails without theirs (`car_rails` is both).
     dropped: std::collections::BTreeMap<u32, dropped::Dropped>,
+    /// skate_vita (CS): moved park pieces' full collision, by piece id (`dropped.rs` `cover_moved_piece`).
+    covers: std::collections::BTreeMap<u32, usize>,
+    /// The prop layer's rows of the dropped terrain and the covers, sorted (`dropped.rs` `placed_ground`).
+    placed_rows: Vec<std::ops::Range<usize>>,
     cars_only_rails: crate::grind_world::props::PropRailPoses,
     /// The living-world cars' rails at this tick's car poses (`set_car_rails`), after the props in the rail query.
     car_rails: crate::grind_world::props::PropRailPoses,
@@ -422,6 +426,16 @@ impl GamePhysics {
             self.animation_profile.wheel_hardness = wheel.clamp(0.0, 1.0);
         }
     }
+    /// The pin bit (actor +0x770 bit 26, set by AI.PinAI / cMsgPinPlayer): 82593640 copies it into the physics
+    /// packet's force-brake byte (+0x2A2C), which brakes a nearly stopped skater riding on 3+ wheels.
+    pub(crate) fn set_pinned(&mut self, pinned: bool) {
+        self.animation_profile.force_braking = pinned;
+    }
+    /// FixSkaterInAir (sim controller 8256E4F0 -> skater slot 30, 82592468): actor +0x770 bit 23 for this frame,
+    /// published as packet +10375 (the air selector's hold, `flags_2468` bit 3).
+    pub(crate) fn set_fixed_in_air(&mut self, fixed: bool) {
+        self.animation_profile.fix_in_air = fixed;
+    }
     pub(crate) fn set_difficulty(&mut self, difficulty: crate::difficulty::Difficulty) {
         // Actor publication carries this selector into the next physical packet.
         // Keep the board, active trick, equipment preferences and controller history.
@@ -474,9 +488,22 @@ impl GamePhysics {
         self.window.as_ref().map(|w| (w.builds, w.last_ms, w.max_ms, w.triangles))
     }
 
+    /// The shared rail query's view (`82C1EAD8`): the static rails, the props' at their last pose (the carried one left
+    /// out), then the placed pieces' and the cars'.
+    pub(crate) fn rail_view(&self) -> crate::grind_world::RailView<'_> {
+        let props = self.prop_dynamics.as_deref();
+        crate::grind_world::RailView {
+            rails: &self.grind_world,
+            props: props.map(|d| d as &dyn crate::grind_world::RailSource),
+            cars: Some(&self.car_rails),
+            skip: props.and_then(|d| d.held()),
+            rules: Default::default(),
+        }
+    }
+
     /// What the on-foot queries see: the map and the prop world (`offboard::BipedWorld`).
     pub(crate) fn biped_world(&self) -> offboard::BipedWorld<'_> {
-        offboard::BipedWorld { map: &self.world, props: self.prop_layer.as_ref().map(crate::skate_world::PropCollisionLayer::world), vehicles: self.on_foot_vehicles.as_deref() }
+        offboard::BipedWorld { map: &self.world, props: self.prop_layer.as_ref().map(crate::skate_world::PropCollisionLayer::world), vehicles: self.on_foot_vehicles.as_deref(), rails: Some(self.rail_view()) }
     }
 
     pub(crate) fn prop_world(&self) -> Option<&BoardWorld> {
@@ -644,6 +671,11 @@ impl GamePhysics {
     /// or the spec gives no body. Returns the body id; a render entity with
     /// `PropInstance { id }` follows it (`sync_prop_transforms`).
     pub(crate) fn spawn_runtime_prop(&mut self, spec: &prop_dynamics::RuntimeProp, surface: u32) -> Option<u32> {
+        self.spawn_shaped_prop(spec, surface, &Default::default())
+    }
+
+    /// [`Self::spawn_runtime_prop`] with the retail shape's face data ([`crate::skate_world::NativeFaces`]).
+    pub(crate) fn spawn_shaped_prop(&mut self, spec: &prop_dynamics::RuntimeProp, surface: u32, native: &crate::skate_world::NativeFaces) -> Option<u32> {
         if !self.owns_props {
             return None;
         }
@@ -664,7 +696,7 @@ impl GamePhysics {
             return None;
         };
         let id = dynamics.next_runtime_id();
-        let instance = match layer.add_instance(id, spec.local.clone(), surface, spec.basis.columns, spec.origin) {
+        let instance = match layer.add_instance_with(id, spec.local.clone(), surface, native, spec.basis.columns, spec.origin) {
             Ok(instance) => instance,
             Err(error) => {
                 warn!("SKATE_PROP_SPAWN: {}: {error}", spec.template);
@@ -980,6 +1012,8 @@ impl GamePhysics {
             grind_world,
             park,
             dropped: Default::default(),
+            covers: Default::default(),
+            placed_rows: Vec::new(),
             cars_only_rails: Default::default(),
             grind_materials,
             offboard_grab_scene: std::sync::Arc::new(offboard_grab_scene),
@@ -1032,6 +1066,8 @@ impl GamePhysics {
             grind_world: std::sync::Arc::clone(&self.grind_world),
             park: None,
             dropped: Default::default(),
+            covers: Default::default(),
+            placed_rows: Vec::new(),
             cars_only_rails: Default::default(),
             grind_materials: self.grind_materials.clone(),
             offboard_grab_scene: std::sync::Arc::clone(&self.offboard_grab_scene),
@@ -1169,7 +1205,7 @@ impl GamePhysics {
         context.board.part_transforms()[skate_core::physics::board::BodyId::Deck.index()]
     }
 
-    /// The deck rigid body's position (its centre of mass, retail `Reckoning+144`) in a context.
+    /// The deck rigid body's position (its center of mass, retail `Reckoning+144`) in a context.
     pub(crate) fn context_deck_position(context: &SkaterPhysicsContext) -> [f32; 3] {
         let p = context.board.bodies()[skate_core::physics::board::BodyId::Deck.index()].rates.position;
         [p.x, p.y, p.z]
@@ -1338,6 +1374,23 @@ fn advance(
 }
 
 impl GamePhysics {
+    /// A static rail's [spline id, type signature] from a grind owner (Grind.IsGrindingGUID compares them).
+    /// The park's railed pieces (tests).
+    #[cfg(test)]
+    pub(crate) fn park_railed_pieces(&self) -> Vec<u32> {
+        self.park.as_ref().map(|p| p.rails.keys().copied().collect()).unwrap_or_default()
+    }
+
+    /// The static rails' primitives (tests).
+    #[cfg(test)]
+    pub(crate) fn grind_primitives(&self) -> &[skate_core::physics::grind_contact::Primitive] {
+        self.grind_world.primitives()
+    }
+
+    pub(crate) fn rail_guids(&self, owner: u64) -> Option<[u64; 2]> {
+        self.grind_world.spline_guids(owner)
+    }
+
     fn finish_skater(&mut self, skater: &mut SkaterRuntime) -> Result<(), String> {
         //Skateboard::UpdatePostPhysics82C02158 prepares the wall probe for
         //the next StartBoard, using this input phase's cached deck toolkit.
@@ -1511,3 +1564,8 @@ pub(crate) fn log_npc() -> u32 {
 pub(crate) fn log_actor() -> &'static str {
     if STEPPING_NPC.with(|c| c.get()) { "npc" } else { "player" }
 }
+
+/// skate_vita (Phase 5 C4): the trigger query points on the real stock skater (upstream's test, data-gated).
+#[cfg(test)]
+#[path = "tests/trigger_points.rs"]
+mod trigger_points_tests;

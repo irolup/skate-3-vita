@@ -33,6 +33,10 @@ pub struct PushSettings {
     pub min_target: f32,
     /// A fixed foot for every push (mod override: `Some(true)` = `RightPush`); `None` = retail's stance rule.
     pub right_foot: Option<bool>,
+    /// OURS, opt-in (off = retail): NPC skaters pump down slopes through the player's auto pump intents
+    /// ([`super::autopilot_brain::pump_magnitude`]); retail AI never posts them (research npc-auto-pump). The player
+    /// autopilot always pumps.
+    pub auto_pump: bool,
 }
 
 impl Default for PushSettings {
@@ -51,6 +55,7 @@ impl Default for PushSettings {
             off_line_distance: 2.0,
             min_target: 4.0,
             right_foot: None,
+            auto_pump: false,
         }
     }
 }
@@ -158,6 +163,63 @@ pub fn push(input: &PushInput, s: &PushSettings) -> Option<[(&'static str, f32);
     }
     let right = s.right_foot.unwrap_or(input.mirrored != input.fakie);
     Some([(if right { "RightPush" } else { "LeftPush" }, 1.0), ("NewPush", 1.0), ("Pushing", 1.0)])
+}
+
+/// Why [`push`] gave no push for `input` (for logs), or `None` when it pushes.
+pub fn no_push_reason(input: &PushInput, s: &PushSettings) -> Option<&'static str> {
+    if push(input, s).is_some() {
+        return None;
+    }
+    Some(if !s.enabled {
+        "disabled"
+    } else if input.speed >= input.target {
+        "at target"
+    } else if NO_PUSH_CATEGORIES.contains(&input.category) {
+        "trick category"
+    } else if input.stuck_stage == NO_PUSH_STUCK_STAGE {
+        "stuck"
+    } else if input.against_forward {
+        "against the line"
+    } else if input.heading_error.abs() >= s.max_heading_error {
+        "heading"
+    } else {
+        "reduced factor"
+    })
+}
+
+/// skate_vita, NOT RETAIL: the puppet skaters replay recorded lines (no motion graph, no push intents), so a push is
+/// read back from the line: the recorded speed grows more than gravity explains. Retail's no-push gates still apply.
+pub const RECORDED_PUSH_GAIN: f32 = 0.6;
+/// The recorded frames looked ahead for the speed gain, and the fewest of them that say anything.
+const RECORDED_PUSH_WINDOW: u32 = 30;
+const RECORDED_PUSH_MIN_WINDOW: u32 = 15;
+
+/// Whether the recorded skater is pushing at (`node`, `into`) ([`RECORDED_PUSH_GAIN`]).
+pub fn recorded_push(line: &ReplayLine, node: u32, into: u32, s: &PushSettings) -> bool {
+    let ground = |n: &super::replay::ReplayNode| n.flags & (node_flags::AIRBORNE | node_flags::OFF_BOARD) == 0;
+    let speed = |step: Vec3| (step[0] * step[0] + step[1] * step[1] + step[2] * step[2]).sqrt() * super::ai_record::FRAMES_PER_SECOND;
+    let Some(here) = line.nodes.get(node as usize).filter(|n| ground(n)) else { return false };
+    let v = speed(here.step);
+    if !s.enabled || v >= s.fast_speed || slope(here.step) < s.downhill_slope {
+        return false;
+    }
+    if (v > s.trick_min_speed && trick_frames(line, node, into, s).is_some()) || off_board_frames(line, node, into, s).is_some() {
+        return false;
+    }
+    let (mut last, mut frames, mut run) = (here, 0u32, 0.0f32);
+    for n in line.nodes.iter().skip(node as usize + 1) {
+        if frames >= RECORDED_PUSH_WINDOW || !ground(n) {
+            break;
+        }
+        run += speed([0, 1, 2].map(|k| n.position[k] - last.position[k])) / super::ai_record::FRAMES_PER_SECOND;
+        frames += u32::from(n.frames);
+        last = n;
+    }
+    if frames < RECORDED_PUSH_MIN_WINDOW || run < 0.1 {
+        return false;
+    }
+    let gain = (speed(last.step) - v) / (frames as f32 / super::ai_record::FRAMES_PER_SECOND);
+    gain + 9.81 * (last.position[1] - here.position[1]) / run > RECORDED_PUSH_GAIN
 }
 
 /// The brake writer's values (`sub_8246B810`, research b347; data-driven, mod-tunable through `npc_push`).
@@ -290,6 +352,42 @@ mod tests {
         assert_eq!(push(&PushInput { off_board_frames: Some(10), ..input(3.0, 8.0) }, &s), None);
         assert!(push(&PushInput { slope: -0.2, ..input(3.0, 8.0) }, &s).is_some());
         assert_eq!(push(&input(2.0, 8.0), &PushSettings { enabled: false, ..s }), None);
+    }
+
+    #[test]
+    fn a_recorded_push_is_a_speed_gain_gravity_does_not_explain() {
+        use super::super::replay::ReplayNode;
+        // Nodes 5 frames apart on a straight line: `speed(i)` m/s, `drop` metres of height lost per node.
+        let line = |speed: &dyn Fn(usize) -> f32, drop: f32| {
+            let mut x = 0.0;
+            let nodes = (0..40)
+                .map(|i| {
+                    let step = speed(i) / 60.0;
+                    let n = ReplayNode { position: [x, -drop * i as f32, 0.0], step: [step, 0.0, 0.0], board: [127; 4], skater: [127; 4], frames: 5, event: 0, flags: 0, jump: None, width: [0; 2] };
+                    x += step * 5.0;
+                    n
+                })
+                .collect();
+            ReplayLine { id: [0; 16], flags: 0, skill: -1, nodes, jumps: Vec::new(), groups: Vec::new() }
+        };
+        let s = PushSettings::default();
+        let gaining = |i: usize| 3.0 + 0.1 * i as f32; // 1.2 m/s2
+        assert!(recorded_push(&line(&gaining, 0.0), 0, 0, &s));
+        assert!(!recorded_push(&line(&|_| 5.0, 0.0), 0, 0, &s), "steady speed");
+        // The same gain down a slope that gives more than that on its own.
+        assert!(!recorded_push(&line(&gaining, 0.06), 0, 0, &s));
+        // Steady speed uphill is held by pushing.
+        assert!(recorded_push(&line(&|_| 5.0, -0.05), 0, 0, &s));
+        assert!(!recorded_push(&line(&|i| 12.0 + 0.1 * i as f32, 0.0), 0, 0, &s), "faster than retail pushes");
+        let mut air = line(&gaining, 0.0);
+        air.nodes[0].flags = node_flags::AIRBORNE;
+        assert!(!recorded_push(&air, 0, 0, &s));
+        let mut trick = line(&gaining, 0.0);
+        trick.nodes[4].event = node_events::START_TRICK;
+        assert!(!recorded_push(&trick, 0, 0, &s), "a trick 20 frames ahead");
+        let mut off = line(&gaining, 0.0);
+        off.nodes[8].flags = node_flags::OFF_BOARD;
+        assert!(!recorded_push(&off, 0, 0, &s));
     }
 
     #[test]

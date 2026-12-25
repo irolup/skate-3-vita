@@ -10,8 +10,8 @@
 //!
 //! Buttons (the screen's handlers, docs/object-dropper-survey.md "The screen"): in the free camera A takes the item
 //! under the cursor (with LB held: a copy of it), X opens the catalogue, Y deletes the item under the cursor, B
-//! leaves; holding an item, A places it (with LB held: places a copy and keeps one in hand), Y deletes it, L3 resets
-//! it, X swaps it for a catalogue item, B puts it back. In the catalogue RT / LT change the super category, Up / Down
+//! leaves; holding an item, A places it (with LB held: places a copy and keeps one in hand), Y deletes it, L3 stands
+//! it upright (still in hand), X swaps it for a catalogue item, B puts it back. In the catalogue RT / LT change the super category, Up / Down
 //! move, A opens a sub category then takes the item previewed at the cursor, B goes back; in the park editor X
 //! changes the item's size. Back opens Properties in the park editor and asks to reset every object in the open
 //! world. A new item, or a copy, joins only when the budgets allow it (8288EE08 / 8288EF58), else the editor refuses
@@ -107,7 +107,6 @@ pub enum Event {
     /// An item left the world.
     Removed(u32),
     /// An authored piece went back on its layout pose.
-    Reset(u32),
     /// An item was taken in hand (its scene id when it came from the world).
     Taken(Option<u32>),
     /// A new item or a copy did not fit the budgets.
@@ -182,6 +181,11 @@ pub struct Editor {
     /// Group select: the selected items (`8288D840`), what A / Y held paint (`S+0x2DC`: 1 add, 2 remove), and how
     /// long A has been held in the free camera (`S+0x20C`; a short press takes, 200 ms starts group select).
     pub group: Vec<u32>,
+    /// The turn an item taken from the catalogue starts with (ObjectDropper.SetCachedOrientation; None: unturned).
+    pub cached_rotation: Option<Quat>,
+    /// A lesson's input filter (AddAllObjectDropperInputFilters / RemoveObjectDropperInputFilter): the actions still allowed
+    /// (retail's names, `General_Pan`, `Manipulate_Place`, ...); None: all of them.
+    filter: Option<std::collections::BTreeSet<String>>,
     a_hold: u32,
     /// The item under the cursor in the free camera, as the screen last showed it (`D+0x1454`).
     highlight: Option<u32>,
@@ -228,6 +232,8 @@ impl Editor {
             style_revert: None,
             colour_revert: None,
             group: Vec::new(),
+            cached_rotation: None,
+            filter: None,
             a_hold: 0,
             highlight: None,
             info: false,
@@ -324,7 +330,8 @@ impl Editor {
             Some(template) if self.fits(item) => {
                 self.history.push(&self.scene);
                 let pivot = self.pivot(item, Vec3::ONE);
-                self.held = Some(Held { item: item.to_owned(), template, rotation: Quat::IDENTITY, source: None, pivot, tint: 0, others: Vec::new() });
+                let rotation = self.cached_rotation.unwrap_or(Quat::IDENTITY);
+                self.held = Some(Held { item: item.to_owned(), template, rotation, source: None, pivot, tint: 0, others: Vec::new() });
                 self.enter(Mode::Manipulate);
                 events.push(Event::Taken(None));
             }
@@ -1002,12 +1009,12 @@ impl Editor {
         self.post(screen::DELETE);
     }
 
-    /// L3: retail's reset of an item: an authored piece goes back on its layout pose, a dropped one is removed.
-    fn reset(&mut self, id: u32, events: &mut Vec<Event>) {
-        if self.scene.reset(id) {
-            events.push(Event::Reset(id));
-        } else {
-            events.push(Event::Removed(id));
+    /// L3 while holding (`82888DA8`): the item stands upright about its middle and stays in hand (a held group turns
+    /// with it). Retail takes the turn from the editor's reference frame (+0x170), identity as initialised.
+    fn reset_held(&mut self) {
+        if let Some(held) = self.held.as_mut() {
+            held.rotation = Quat::IDENTITY;
+            self.snapped = None;
         }
     }
 
@@ -1023,6 +1030,80 @@ impl Editor {
         self.post(screen::REFRESH_FENG_SHUI);
     }
 
+    /// A lesson's filter: the actions still allowed (None: all). `General_Pan`, `General_Elevate`, `General_NewObject`, `General_Delete`,
+    /// `General_Back`, `General_QuickMenu`, `General_AdvancedModifier`, `FreeCam_PickUp` / `Clone` / `GroupSelect`, `Catalog_Browse` /
+    /// `Select`, `Manipulate_Place` / `PlaceAndClone` / `Rotate` / `Reset`, `GroupSelect_Add` / `Remove` / `Clone`, `QuickMenu_Back` /
+    /// `Color`, `ColorMenu_Select` / `Apply` (retail's names; which button each is, is ours).
+    pub fn set_filter(&mut self, allowed: Option<std::collections::BTreeSet<String>>) {
+        self.filter = allowed;
+    }
+
+    /// What the filter takes away from this poll's input.
+    fn gate(&self, input: &mut EditorInput, allowed: &std::collections::BTreeSet<String>) {
+        let ok = |name: &str| allowed.contains(name);
+        if !ok("General_Pan") {
+            input.left = [0.0; 4];
+            input.step = [false; 4];
+        }
+        if !ok("General_Elevate") {
+            input.elevate = [false; 2];
+            input.step_elevate = [false; 2];
+        }
+        let duplicate = input.duplicate;
+        let p = &mut input.pressed;
+        match self.mode {
+            Mode::FreeCam => {
+                let a = if duplicate { ok("FreeCam_Clone") } else { ok("FreeCam_PickUp") || ok("FreeCam_GroupSelect") };
+                p.a &= a;
+                input.select &= ok("FreeCam_GroupSelect");
+                p.x &= ok("General_NewObject");
+                p.y &= ok("General_Delete");
+                p.back &= ok("General_QuickMenu");
+                p.b &= ok("General_Back");
+            }
+            Mode::Catalog => {
+                p.a &= ok("Catalog_Select");
+                p.b &= ok("General_Back");
+                if !ok("Catalog_Browse") {
+                    input.step = [false; 4];
+                    input.step_side = [false; 2];
+                    input.step_elevate = [false; 2];
+                    p.rt = false;
+                    p.lt = false;
+                }
+            }
+            Mode::Manipulate => {
+                p.a &= if duplicate { ok("Manipulate_PlaceAndClone") } else { ok("Manipulate_Place") };
+                p.l3 &= ok("Manipulate_Reset");
+                p.y &= ok("General_Delete");
+                p.x &= ok("General_NewObject");
+                p.back &= ok("General_QuickMenu");
+                p.b &= ok("General_Back");
+                input.rotate &= ok("Manipulate_Rotate");
+                input.advanced &= ok("General_AdvancedModifier");
+            }
+            Mode::Group => {
+                input.select &= ok("GroupSelect_Add");
+                input.delete &= ok("GroupSelect_Remove");
+                p.x &= if duplicate { ok("GroupSelect_Clone") } else { ok("General_NewObject") || ok("GroupSelect_Add") };
+                p.back &= ok("General_QuickMenu");
+                p.b &= ok("General_Back");
+            }
+            Mode::Properties => {
+                p.b &= ok("QuickMenu_Back");
+                if self.quick.page == quick::Page::Color {
+                    p.a &= ok("ColorMenu_Apply");
+                    if !ok("ColorMenu_Select") {
+                        input.step = [false; 4];
+                        input.step_side = [false; 2];
+                    }
+                } else {
+                    p.a &= ok("QuickMenu_Color");
+                }
+            }
+        }
+    }
+
     /// One fixed update from the native pad slots (`skate_core::input::xbox::convert`): the buttons, then the camera
     /// turns and zooms and the cursor moves, or the held item turns or steps (the catalogue freezes both; the pad
     /// is still polled). Returns what happened.
@@ -1031,6 +1112,10 @@ impl Editor {
         if self.variant == Variant::World {
             // No locked axis or fine tune in the open world (the movie keeps both disabled, `825C66D8` ignores them).
             input.lock = false;
+        }
+        if let Some(allowed) = self.filter.take() {
+            self.gate(&mut input, &allowed);
+            self.filter = Some(allowed);
         }
         let mut events = Vec::new();
         let p = input.pressed;
@@ -1126,12 +1211,7 @@ impl Editor {
                 } else if p.y {
                     self.delete(&mut events);
                 } else if p.l3 {
-                    if let Some(held) = self.held.take() {
-                        for id in held.source.map(|s| s.0).into_iter().chain(held.others.iter().filter_map(|m| m.source.map(|s| s.0))) {
-                            self.reset(id, &mut events);
-                        }
-                    }
-                    self.enter(Mode::FreeCam);
+                    self.reset_held();
                 } else if p.x {
                     self.open_catalog(&mut events);
                     return events;
@@ -1393,6 +1473,18 @@ impl Editor {
     /// The world item under the cursor (free camera, group select).
     pub fn highlighted(&self) -> Option<u32> {
         self.highlight
+    }
+
+    /// The terrain id of what is in hand: the item's own, or the one a new item will be placed under (None: nothing in hand).
+    pub fn held_terrain_id(&self) -> Option<u32> {
+        let held = self.held.as_ref()?;
+        Some(scene::terrain_of(held.source.map_or_else(|| self.scene.next_id(), |s| s.0)))
+    }
+
+    /// The editor's mode as the lessons ask it (IsInManipulateMode and the rest).
+    pub fn lesson_modes(&self) -> (bool, bool, bool, bool, bool) {
+        let visual = self.mode == Mode::Properties && matches!(self.quick.page, quick::Page::Style | quick::Page::Color);
+        (self.mode == Mode::Manipulate, self.mode == Mode::FreeCam, self.mode == Mode::Group, self.mode == Mode::Properties && !visual, visual)
     }
 }
 
@@ -2042,30 +2134,17 @@ mod tests {
     }
 
     #[test]
-    fn l3_resets_an_authored_piece_and_removes_a_dropped_item() {
-        let rotation = Quat::from_rotation_y(0.5);
-        let scene = Scene::from_layout([(7, "RAMP".to_owned(), scene::affine(Vec3::new(10.0, 0.0, 0.0), rotation, Vec3::ONE))]);
+    fn l3_stands_the_held_piece_upright_and_keeps_it_in_hand() {
+        let tipped = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let scene = Scene::from_layout([(7, "RAMP".to_owned(), scene::affine(Vec3::new(10.0, 0.0, 0.0), tipped, Vec3::ONE))]);
         let mut editor = Editor::open(tuning(), catalog(), scene, Vec3::new(10.0, 0.0, 0.0), 0.0);
         settle(&mut editor);
-        // Take the layout piece, move it, place it: it remembers its layout pose.
-        press(&mut editor, A, &[]);
-        for _ in 0..10 {
-            editor.update(&slots(|s| s[16] = 1.0), &Flat(0.0));
-        }
-        press(&mut editor, A, &[]);
-        let moved = editor.scene.get(7).unwrap().position;
-        assert!(moved.x > 10.0);
-        // Taken again, L3 puts it back on the layout pose (the free camera has no reset: `825CBB18`).
+        // The free camera has no reset (`825CBB18`).
         assert!(press(&mut editor, L3, &[]).is_empty());
         assert_eq!(press(&mut editor, A, &[]), vec![Event::Taken(Some(7))]);
-        assert_eq!(press(&mut editor, L3, &[]), vec![Event::Reset(7)]);
-        assert_eq!(editor.scene.get(7).unwrap().position, Vec3::new(10.0, 0.0, 0.0));
-        // A dropped item resets out of the world.
-        editor.choose("PROP", &mut Vec::new());
-        let id = match press(&mut editor, A, &[])[..] { [Event::Placed(id)] => id, ref e => panic!("{e:?}") };
-        assert_eq!(press(&mut editor, A, &[]), vec![Event::Taken(Some(id))]);
-        assert_eq!(press(&mut editor, L3, &[]), vec![Event::Removed(id)]);
-        assert!(editor.scene.get(id).is_none());
+        assert!(press(&mut editor, L3, &[]).is_empty());
+        assert_eq!(editor.held.as_ref().unwrap().rotation, Quat::IDENTITY);
+        assert_eq!(editor.mode, Mode::Manipulate);
     }
 
     #[test]

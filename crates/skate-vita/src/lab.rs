@@ -165,6 +165,8 @@ pub(crate) struct Shared {
     /// (Yes: true).
     pub dropper_ask_reset: bool,
     pub dropper_reset: Option<bool>,
+    /// The street sweeper code: the moved objects go back.
+    pub objects_reset: bool,
     /// Start in a park editor: the main thread asks the editor to close before the pause menu opens (retail
     /// `825CB440`), and keeps whether its screen is still on the menu stage (the pause waits for both, else the pause
     /// menu's captured frame shows the editor's screen under it).
@@ -172,6 +174,8 @@ pub(crate) struct Shared {
     pub dropper_screen_loaded: bool,
     /// The loaded world is a skate.Park (the phone's rows: Edit Park, Reset All Props).
     pub in_skate_park: bool,
+    /// An anywhere photo runs: the phone's third row places the photographer.
+    pub photographer_armed: bool,
     /// The park teleporters the player placed with the Object Dropper (`Session::dropper_teleporters`).
     pub park_teleporters: Vec<skate_sim::object_dropper::world::ParkTeleporter>,
     /// The loaded world's car models for the main thread (`Session::car_models` order; an
@@ -191,6 +195,8 @@ pub(crate) struct Shared {
     // Game.
     /// The difficulty to load with (and to apply live when it changes).
     pub difficulty: crate::settings::Difficulty,
+    /// Game Settings > Camera Angle High (applied to the session live).
+    pub camera_high: bool,
     /// The solve's constraint iterations (the Physics setting: 25 Fast, 50 Retail).
     pub solver_iterations: u32,
     /// The Object Dropper's "All objects" setting (taken when the editor next opens), and its measuring limits (the
@@ -221,21 +227,99 @@ pub(crate) struct Shared {
     pub park_unsaved: bool,
     /// Requests from Call Skater (FE 62): a character key to call (true) or dismiss (false), in order.
     pub skater_calls: Vec<(String, bool)>,
+    /// Phase 5 C11d: the save skater slots of the joined teammates (1..4), from the career; `teammate_slots_changed`
+    /// sends them to the loaded district's pool.
+    pub teammate_slots: std::collections::BTreeSet<u32>,
+    pub teammate_slots_changed: bool,
     /// The called skaters (character keys, oldest first) and the NPC serials of those riding, as of the last tick.
     pub called_skaters: Vec<String>,
     pub called_serials: Vec<u32>,
+    /// A challenge's camera: the NPC it follows (serial) and the black overlay's alpha.
+    pub staging: (Option<u32>, f32),
+    /// A photo challenge's photo NIS for the main thread to play, and the shot picker open over it.
+    pub photo_reel: Option<skate_sim::challenges::ftl::PhotoReel>,
+    pub photo_picker: bool,
+    /// The main thread's answers: the photo NIS is up at its shots; the photo was taken.
+    pub photo_reel_shown: bool,
+    /// A highlight clip was skipped (A); the reel, or a dropped photo NIS, is over (from the sim thread).
+    pub reel_skipped: bool,
+    pub reel_over: bool,
+    pub photo_taken: Option<skate_core::challenges::photo_select::FinishMode>,
+    /// The actors with a follow indicator (their trail is drawn; no minimap icon).
+    pub follow_serials: Vec<u32>,
     /// Request: teleport the skater to a locator (a Challenge Map location); it waits while a world loads, then
     /// applies to the new session.
     pub teleport: Option<[[f32; 4]; 4]>,
+    /// The pending `teleport` lands on foot (a Challenge Map sign-up, upstream `plan_sign_up`).
+    pub teleport_on_foot: bool,
+    /// Phase 5 C11: a challenge signed up from the Challenge Map, started once its world and the teleport are done.
+    pub challenge_map_sign_up: Option<String>,
+    /// Phase 5 C11f: a challenge offered without a sign-up spot (the career's queued first challenge): its sign-up
+    /// card opens first, and Start signs up through the Challenge Map's path (upstream `ChallengeOffer`).
+    pub challenge_offer: Option<String>,
+    /// A new challenge director was installed: the career's records are wanted again.
+    pub challenge_records_wanted: bool,
     pub score: skate_sim::live::Score,
     /// The career stats totals (loaded by the main thread at boot; the sim thread copies the session's when they
     /// change, the main thread writes them when `career_changed`).
     pub career: skate_core::career_stats::CareerStats,
     pub career_changed: bool,
+    /// A new career reset the totals: the session starts its own again from them.
+    pub career_restart: bool,
     /// The unlock store and the team brand (loaded by the main thread at boot; written by it when
     /// `progression_changed`).
     pub progression: crate::progression::Progression,
     pub progression_changed: bool,
+    /// Messages for the career on the main thread (challenge results, discoveries), oldest first (Phase 5 C5).
+    pub career_messages: Vec<skate_ui::career_host::CareerMessage>,
+    /// Phase 5 C6: the challenge HUD components asked for and what they show (`challenge_hud::Feed`), and `dev-start`'s
+    /// commands for the challenge screens (`screens poster`, `screens end pass`, ...), for the main thread.
+    pub challenge_hud: crate::challenge_hud::Feed,
+    /// Phase 5 C7 (`challenge_flow.rs`): the world's spots, the ones whose sign-up sphere holds the player, the run
+    /// (sim thread), and the main thread's requests, records and "the HUD is loaded".
+    pub challenge_listings: Vec<crate::challenge_flow::ListingInfo>,
+    pub challenge_near: Vec<String>,
+    pub challenge_running: Option<String>,
+    pub challenge_request: Option<crate::challenge_flow::Request>,
+    pub challenge_records: Option<Box<skate_sim::challenges::director::Records>>,
+    pub challenge_hud_ready: bool,
+    /// Phase 5 C11g (lesson demos): `nis.pak` is there (main thread), the scene asked for and its serial (sim
+    /// thread: a new serial restarts), and the main thread's report that it ended.
+    pub nis_available: bool,
+    pub nis: Option<String>,
+    pub nis_serial: u32,
+    pub nis_done: bool,
+    /// The scene is the career's own, between challenges (career_shows.rs): no challenge runs, and the main thread takes its end.
+    pub nis_career: bool,
+    /// How much of the screen the out of bounds static covers, 0 to 1.
+    pub oob_static: f32,
+    /// With `nis_done`: the scene could not be shown.
+    pub nis_failed: bool,
+    /// The requested scene is a win's outro: where it plays; its first actor is the player.
+    pub nis_outro: Option<skate_data::career_rows::OutroScene>,
+    /// A team challenge's intro: who stands in each of the scene's actor slots.
+    pub nis_cast: Option<Vec<skate_sim::challenges::teams::CastSlot>>,
+    /// Game Settings > Units (the distance meter's feet), set by the main thread each frame.
+    pub imperial: bool,
+    /// A race's minimap gate icons (sim thread), drawn by the minimap with the career's icon records.
+    /// Phase 5 C12 M2: a challenge's music triggers (code, contest), for the main thread's music.
+    pub music_triggers: Vec<(u8, bool)>,
+    pub challenge_gate_icons: Vec<skate_sim::challenges::race::GateIcon>,
+    /// A race's gate ribbons: indicator row, colour row, box frame (rows right, up, forward, centre), half extents.
+    pub challenge_ribbons: Vec<(String, Option<String>, [[f32; 4]; 4], [f32; 3])>,
+    /// The running challenge's own marker ribbons (races, contests, own the spot, 1-Ups), beside the gates'.
+    /// The free skate icons over the open challenges.
+    pub challenge_world_icons: Vec<(String, Option<String>, [[f32; 4]; 4], [f32; 3])>,
+    pub challenge_own_ribbons: Vec<(String, Option<String>, [[f32; 4]; 4], [f32; 3])>,
+    /// Tutorials (Phase 5 C8): callout changes and an end dialog to open (sim thread), its pick (main thread).
+    pub challenge_callouts: Vec<crate::challenge_flow::CalloutCommand>,
+    pub challenge_end_dialog: Option<crate::challenge_flow::EndRequest>,
+    pub challenge_end_choice: Option<skate_core::challenges::end_dialog::Action>,
+    #[cfg(feature = "dev-start")]
+    pub screen_commands: Vec<String>,
+    /// `dev-start`'s career commands for the main thread (`career new`, `career skip`, `grant all`).
+    #[cfg(feature = "dev-start")]
+    pub career_commands: Vec<String>,
     /// The created skaters (loaded by the main thread at boot; written by it when `skaters_changed`).
     pub skaters: crate::skaters::Skaters,
     pub skaters_changed: bool,
@@ -307,6 +391,7 @@ pub(crate) fn sim_thread(shared: &Mutex<Shared>) {
         crate::world_replay::clear();
         crate::packs::stop_district();
         crate::alloc::chunk_census("at the change");
+        crate::alloc::release_reserve();
         crate::alloc::flush_every_thread();
         std::thread::sleep(Duration::from_millis(100));
         {
@@ -355,6 +440,8 @@ pub(crate) fn sim_thread(shared: &Mutex<Shared>) {
         let mut session = match session {
             Ok(mut session) => {
                 crate::alloc::stage(&format!("{name}: session loaded (before the living world)"));
+                // Game Settings > Camera Angle (the session starts on Low, a new retail profile's).
+                session.set_camera_type(u32::from(shared.lock().unwrap().camera_high));
                 if let Some(profile) = shared.lock().unwrap().skater_profile.clone() {
                     session.set_profile(profile);
                 }
@@ -364,6 +451,7 @@ pub(crate) fn sim_thread(shared: &Mutex<Shared>) {
                 // The living world (districts) and its car models for the renderer.
                 let settings = shared.lock().unwrap().living.clone();
                 let cars = if session.start_living_world(settings) {
+                    session.set_teammate_slots(&shared.lock().unwrap().teammate_slots);
                     let models: Vec<Option<vita_pack::skater::Skater>> = session
                         .car_models()
                         .iter()
@@ -470,9 +558,13 @@ pub(crate) const ANIMATION_BUDGET: usize = 16 << 20;
 
 fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut difficulty: &'static str, map: &str) {
     let mut next = Instant::now();
+    // Phase 5 C7: the challenge director for this world's own the spots (the career's rows, discovery, the run).
+    let mut flow = crate::challenge_flow::Flow::default();
+    flow.install(session, shared, map);
     let mut cues = crate::audio::Cues::default();
     let mut events = Vec::new();
     let mut last_wake = next;
+    let mut camera_high = shared.lock().unwrap().camera_high;
     let mut second = Instant::now();
     let mut max_this_second = 0u32;
     // Every tick's pad state, so a failed session can be replayed on the desktop
@@ -581,6 +673,9 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
                     session.set_profile(profile);
                 }
             }
+            if std::mem::take(&mut s.teammate_slots_changed) {
+                session.set_teammate_slots(&s.teammate_slots);
+            }
             if std::mem::take(&mut s.living_changed) {
                 session.set_living_settings(s.living.clone());
                 println!("living world: {:?} (live)", s.living);
@@ -593,10 +688,16 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
                 }
             }
             s.called_skaters = session.called_skaters();
+            s.staging = session.challenge_staging();
             s.called_serials = session.called_serials();
+            s.follow_serials = session.follow_serials();
             s.living_counts = session.living_counts();
             if let (Some([skaters, peds, cars]), 0) = (s.living_counts, session.ticks() % 600) {
                 println!("LIVING skaters={skaters} peds={peds} cars={cars} tick={} {}", session.ticks(), session.ped_brain_summary());
+            }
+            if s.camera_high != camera_high {
+                camera_high = s.camera_high;
+                session.set_camera_type(u32::from(camera_high));
             }
             if s.difficulty.key() != difficulty {
                 difficulty = s.difficulty.key();
@@ -627,12 +728,20 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
                     }
                 }
                 if let Some(matrix) = s.teleport.take() {
-                    match session.teleport(matrix) {
+                    let on_board = !std::mem::take(&mut s.teleport_on_foot);
+                    match session.teleport_ex(matrix, on_board) {
                         Ok(()) => println!("teleport to ({:.1}, {:.1}, {:.1})", matrix[3][0], matrix[3][1], matrix[3][2]),
                         Err(e) => println!("teleport: {e}"),
                     }
                 }
             }
+        }
+        // The heap refused a block: the caches shrink on this tick, not at the next check.
+        if crate::alloc::take_low() {
+            budgets.refused();
+            crate::world_replay::set_budget(budgets.replay);
+            session.set_animation_budget(budgets.animation);
+            println!("MEMORY LOW: a block was refused at {:.1} MB held; the replay and the animation keys shrink for a minute", (crate::alloc::large_blocks().0 + crate::alloc::small_blocks()) as f64 / 1e6);
         }
         let now = Instant::now();
         if now - last_wake > SUSPEND_GAP {
@@ -678,6 +787,11 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
                 let scripted = input.xbox(&sample, &settings);
                 scripted
             };
+            // Phase 5 C4: an unattended challenge script runs every tick and may ride for the player.
+            #[cfg(feature = "dev-start")]
+            if let Some(pad) = crate::dev_start::tick(shared, session) {
+                state = pad;
+            }
             let values = convert(&state, 0);
             let converted = [
                 [values[16] - values[17], values[18] - values[19]],
@@ -699,7 +813,12 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
             // The phone's Object Dropper row (LB held, B pressed: retail FE input 0x40) opens the editor.
             let pressed = state.buttons & !previous_buttons;
             previous_buttons = state.buttons;
-            if !session.editor_open() && !session.editor_pending() && state.buttons & crate::dropper::LB != 0 && pressed & crate::dropper::B != 0 {
+            // While an anywhere photo runs that row is Place Photographer instead.
+            if !session.editor_open() && session.photographer_armed() && state.buttons & crate::dropper::LB != 0 && pressed & crate::dropper::B != 0 {
+                if session.place_photographer() {
+                    println!("CHALLENGE photographer placed");
+                }
+            } else if !session.editor_open() && !session.editor_pending() && state.buttons & crate::dropper::LB != 0 && pressed & crate::dropper::B != 0 {
                 // The skater brakes first; the editor opens once they have stopped.
                 session.request_editor();
                 println!("object dropper: asked (the skater brakes)");
@@ -709,6 +828,10 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
             if !session.editor_open() && session.in_skate_park() && state.buttons & crate::dropper::LB != 0 && pressed & crate::dropper::Y != 0 {
                 session.reset_dropper();
                 println!("object dropper: reset all props");
+            }
+            if std::mem::take(&mut shared.lock().unwrap().objects_reset) {
+                session.reset_moved_objects();
+                println!("cheat: moved objects back");
             }
             // Start in a park editor: closed before the pause menu opens.
             if std::mem::take(&mut shared.lock().unwrap().dropper_close) && session.editor_open() {
@@ -830,9 +953,11 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
                 s.props.extend_from_slice(&props);
             }
             push_hud(&mut s, session.hud_feed());
+            flow.pump(session, &mut s);
             s.dropper = dropper_frame;
             s.dropper_screen = dropper_screen;
             s.in_skate_park = session.in_skate_park();
+            s.photographer_armed = session.photographer_armed();
             s.park_teleporters = session.dropper_teleporters();
             s.park_unsaved = session.park_unsaved();
             s.dropper_posts.extend(dropper_posts);
@@ -899,6 +1024,7 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
             s.speed = session.board().1;
             publish_career(&mut s, session);
             drop(s);
+            crate::alloc::keep_reserve();
             let held = crate::alloc::large_blocks().0 + crate::alloc::small_blocks();
             if budgets.update(held, crate::world_replay::bytes(), session.animation_bytes()) {
                 crate::world_replay::set_budget(budgets.replay);
@@ -933,10 +1059,15 @@ fn run_session(shared: &Mutex<Shared>, input: &Input, session: &mut Session, mut
     }
 }
 
-/// The session's career stats totals, when they changed, for the main thread to save.
+/// The session's career stats totals, when they changed, for the main thread to save. After a new career the session
+/// counts from the reset totals instead (its own old ones came back over them; owner, 24 Dec 2026).
 fn publish_career(s: &mut Shared, session: &mut Session) {
+    if std::mem::take(&mut s.career_restart) {
+        session.start_career_stats(s.career.clone());
+        return;
+    }
     if let Some(stats) = session.changed_career_stats() {
-        s.career.clone_from(stats);
+        s.career.take_session(stats);
         s.career_changed = true;
     }
 }

@@ -32,6 +32,8 @@ const MAX_SAMPLES: usize = 10;
 /// Drawn only within 400 m of the player (`82D4F8A8`), at most 22 (`82D5D478`), nearest first (b538).
 const DRAW_DISTANCE: f32 = 400.0;
 const MAX_DRAWN: usize = 22;
+/// Gate and marker ribbons drawn at once: a challenge's chevron runs pass the icons' 22.
+const MAX_RIBBONS_DRAWN: usize = 40;
 
 #[derive(Clone, Debug, Deserialize)]
 struct Style {
@@ -319,6 +321,147 @@ impl Icons {
     }
 }
 
+/// The spline's extent (max - min of its curve) per axis, and its middle.
+fn spline_bounds(spline: &Spline) -> (Vec3, Vec3) {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for [c3, c2, c1, c0] in &spline.segments {
+        for k in 0..=16 {
+            let t = k as f32 / 16.0;
+            let p = Vec3::from(*c3) * t * t * t + Vec3::from(*c2) * t * t + Vec3::from(*c1) * t + Vec3::from(*c0);
+            (lo, hi) = (lo.min(p), hi.max(p));
+        }
+    }
+    if lo.x > hi.x { (Vec3::ZERO, Vec3::ZERO) } else { (hi - lo, (hi + lo) * 0.5) }
+}
+
+/// `827AF330`: the scale that fits a spline of `size` to a box of `half` extents (2 he / size per axis; a flat spline,
+/// size z 0, takes the x scale for z). Research race-gate-ribbon-anchor.md section 2.
+pub fn fit_scale(size: Vec3, half: [f32; 3]) -> Vec3 {
+    let axis = |h: f32, s: f32| if s > 1e-6 { 2.0 * h / s } else { 1.0 };
+    let x = axis(half[0], size.x);
+    Vec3::new(x, axis(half[1], size.y), if size.z > 1e-6 { 2.0 * half[2] / size.z } else { x })
+}
+
+/// The race gates' ribbons (Phase 5 C9d, upstream `visual_indicators` with `RaceIndicators`): one mesh per indicator row,
+/// one colour pair per colour row, drawn through the scene's marker set.
+pub struct GateRibbons {
+    pub meshes: Vec<(Vec<[f32; 5]>, Vec<u16>)>,
+    pub colours: Vec<(vita_pack::texture::Texture, vita_pack::texture::Texture)>,
+    /// Per indicator row name: its mesh, the spline's size and middle, whether it billboards, its offset, its style.
+    rows: BTreeMap<String, (usize, Vec3, Vec3, bool, Vec3, Style)>,
+    colour_names: Vec<String>,
+}
+
+const DEFAULT_COLOUR: &str = "default";
+
+impl GateRibbons {
+    /// A tutorial hull's shapes are rows named "hull:<tutorial>:<id>" (`Marker::hull`): this is "hull:<tutorial>:" of a
+    /// placement that needs them.
+    pub fn group(placements: &[(String, Option<String>, [[f32; 4]; 4], [f32; 3])]) -> Option<&str> {
+        placements.iter().find(|p| p.0.starts_with("hull:")).and_then(|p| p.0.rfind(':').map(|i| &p.0[..=i]))
+    }
+
+    /// The gate rows of ui.pak's file, with the hull shapes of one `group` only (every tutorial's at once would be
+    /// megabytes of vertices). None: no file, or no row to draw.
+    pub fn load(read: &dyn Fn(&str) -> Result<Vec<u8>, String>, group: Option<&str>, wanted: &std::collections::BTreeSet<&str>) -> Option<Self> {
+        let file: File = serde_json::from_slice(&read(PATH).ok()?).ok().filter(|f: &File| f.format == "skate3rust.visual-indicators" && f.version == 1)?;
+        let folder = file.textures.as_deref().unwrap_or("visual-indicators");
+        let (mut meshes, mut rows) = (Vec::new(), BTreeMap::new());
+        for (key, indicator) in &file.indicators {
+            if key.starts_with("hull:") && !group.is_some_and(|g| key.starts_with(g)) {
+                continue;
+            }
+            // Meshes for the wanted names only (a placement names its row or the row's hash).
+            let hash = skate_data::attrib_hash::hash(key);
+            if !wanted.iter().any(|w| *w == key || w.strip_prefix("Hash_").and_then(|h| u64::from_str_radix(h, 16).ok()) == Some(hash)) {
+                continue;
+            }
+            let Some(spline) = indicator.spline.as_deref().and_then(|s| file.splines.get(s)) else { continue };
+            let style = file.styles.get(indicator.style.as_deref().unwrap_or("default")).or(file.styles.get("default")).cloned()?;
+            let (size, middle) = spline_bounds(spline);
+            rows.insert(key.clone(), (meshes.len(), size, middle, spline.kind & 1 == 1, Vec3::from(indicator.offset), style.clone()));
+            meshes.push(ribbon(spline, &style));
+        }
+        let (mut colours, mut colour_names) = (Vec::new(), Vec::new());
+        for (name, c) in &file.colours {
+            let texture = |n: &str| {
+                let (w, h, rgba) = read(&format!("private/{folder}/{n}.png")).and_then(|b| png(&b)).ok()?;
+                Some(vita_pack::texture::Texture { width: w as u16, height: h as u16, format: vita_pack::texture::Format::Rgba8, mips: vec![rgba] })
+            };
+            if let (Some(f), Some(b)) = (texture(&c.front), texture(&c.background)) {
+                colour_names.push(name.clone());
+                colours.push((f, b));
+            }
+        }
+        println!("gate ribbons: {} rows, {} colours", rows.len(), colours.len());
+        (!rows.is_empty() && !colours.is_empty()).then_some(Self { meshes, colours, rows, colour_names })
+    }
+
+    /// A row or colour name as given, or `Hash_<16 hex>` matched to its readable key by the attrib hash.
+    fn find<'a, V>(rows: impl Iterator<Item = (&'a String, V)>, name: &str) -> Option<V> {
+        let wanted = name.strip_prefix("Hash_").and_then(|h| u64::from_str_radix(h, 16).ok());
+        rows.into_iter().find(|(k, _)| k.as_str() == name || wanted.is_some_and(|h| skate_data::attrib_hash::hash(k) == h)).map(|(_, v)| v)
+    }
+
+    /// This frame's gate instances: each placement fitted to its box, faded on view depth, the nearest 22 within 400 m.
+    #[cfg(target_os = "vita")]
+    pub fn instances(&self, placements: &[(String, Option<String>, [[f32; 4]; 4], [f32; 3])], player: Vec3, camera: &Mat4, out: &mut Vec<vita_render::scene::MarkerInstance>) {
+        out.clear();
+        let eye = camera.w_axis.truncate();
+        let forward = -camera.z_axis.truncate().normalize_or_zero();
+        let mut near: Vec<(f32, &(String, Option<String>, [[f32; 4]; 4], [f32; 3]))> =
+            placements.iter().map(|p| (Vec3::new(p.2[3][0], p.2[3][1], p.2[3][2]).distance(player), p)).filter(|(d, _)| *d < DRAW_DISTANCE).collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, (key, colour, m, half)) in near.into_iter().take(MAX_RIBBONS_DRAWN) {
+            let Some((mesh, size, middle, billboard, offset, style)) = Self::find(self.rows.iter(), key) else {
+                static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                if let Ok(mut said) = SAID.lock() {
+                    if !said.contains(key) {
+                        println!("gate ribbons: no row for {key}");
+                        said.push(key.clone());
+                    }
+                }
+                continue;
+            };
+            let colour = colour
+                .as_deref()
+                .and_then(|c| Self::find(self.colour_names.iter().enumerate().map(|(i, n)| (n, i)), c))
+                .or_else(|| self.colour_names.iter().position(|n| n == DEFAULT_COLOUR))
+                .unwrap_or(0);
+            let row = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
+            let at = row(3);
+            let to = at - eye;
+            let depth = to.dot(forward);
+            let alpha = if depth <= 0.0 { 0.0 } else { style.alpha(depth) };
+            if alpha <= 0.0 {
+                continue;
+            }
+            let mut basis = Mat3::from_cols(row(0).normalize_or_zero(), row(1).normalize_or_zero(), row(2).normalize_or_zero());
+            if *billboard {
+                let up = basis.y_axis;
+                let back = -forward;
+                if let Some(f) = (back - up * back.dot(up)).try_normalize() {
+                    basis = Mat3::from_cols(up.cross(f), up, f);
+                }
+            }
+            // No box (a tutorial's marker): the shape at its own size, its origin at the frame moved by the row's offset
+            // (rows right, up, forward), as the teleporter icons stand.
+            let fitted = *half != [0.0; 3];
+            let scale = if fitted { fit_scale(*size, *half) } else { Vec3::ONE };
+            // The ribbon's bounds sit on the box (the arch's local origin is at its feet, not its middle: placed at the box
+            // centre it floated half a gate too high). [inferred: upstream leaves whether retail recentres open]
+            let centred = if fitted {
+                at - (basis.x_axis * scale.x * middle.x + basis.y_axis * scale.y * middle.y + basis.z_axis * scale.z * middle.z)
+            } else {
+                at + basis * *offset
+            };
+            let model = Mat4::from_cols((basis.x_axis * scale.x).extend(0.0), (basis.y_axis * scale.y).extend(0.0), (basis.z_axis * scale.z).extend(0.0), centred.extend(1.0));
+            let [front, back] = style.intensity;
+            out.push(vita_render::scene::MarkerInstance { mesh: *mesh, colour, model, front: front * alpha, background: [back, (back * alpha).max(0.0).sqrt()] });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +481,12 @@ mod tests {
     }
 
     /// Three crossed strips over one straight segment: (10 + 1) points x 2 edges per strip.
+    #[test]
+    fn a_gate_ribbon_fits_its_box() {
+        let s = fit_scale(Vec3::new(10.04, 4.41, 0.0), [3.9, 3.5, 1.6]);
+        assert!((s.x - 2.0 * 3.9 / 10.04).abs() < 1e-5 && (s.y - 2.0 * 3.5 / 4.41).abs() < 1e-5 && s.z == s.x, "{s:?}");
+    }
+
     #[test]
     fn a_ribbon_has_three_strips() {
         let spline = Spline { segments: vec![[[0.0; 3], [0.0; 3], [1.0, 0.0, 0.0], [0.0; 3]]], kind: 3 };

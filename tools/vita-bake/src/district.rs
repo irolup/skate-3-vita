@@ -154,7 +154,7 @@ pub fn stats(install: &Path, names: &[String]) -> Result<(), String> {
         // The collision a window around the skater would hold (a square of side 2R, in
         // 32 m cells), centred on every occupied cell: the streamed-collision budget.
         let mut windows = String::new();
-        for radius in [100.0_f32, 200.0, 300.0] {
+        for radius in [60.0_f32, 100.0, 200.0, 300.0] {
             let reach = (radius / CELL).ceil() as i32;
             let mut counts: Vec<usize> = cells
                 .keys()

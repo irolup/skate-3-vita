@@ -35,11 +35,14 @@ const TABLE_CLASSES: [&str; 6] = [
 /// living-world loader parses its tables whole: one file with the ped classes cost each of them
 /// about 8 MB of parse while it ran).
 /// With the behaviour runtime's (mood, chase, takedown, sight, conversations, plugins, hand props).
-const PED_TABLE_CLASSES: [&str; 16] = [
+const PED_TABLE_CLASSES: [&str; 18] = [
     "livingworld_entitycategories",
     "livingworld_entities",
     "livingworld_models",
     "livingworld_entity_animation",
+    // The head look-at (06f27a5c, b1019): per-type limits and the tracking switch.
+    "livingworld_entity_animation_postadjust",
+    "livingworld_entity_headtracking",
     "livingworld_moodeventcategories",
     "livingworld_entities_moodresults",
     "livingworld_entities_moodreactions",
@@ -122,14 +125,25 @@ pub fn bake(install: &Path, out: &Path) -> Result<(), String> {
     println!("  vehicles.json: {} KiB ({} KiB exported), {} spawnable models", vehicles_bytes.len() / 1024, std::fs::metadata(dir.join("vehicles.json")).map_or(0, |m| m.len()) / 1024, spawnable.len());
     files.push(File { path: "private/living_world/vehicles.json".into(), bytes: vehicles_bytes });
 
+    // The NPC skaters' profiles without `ai_characters` (06f27a5c: the challenge racers' profiles, 164 KiB): nothing
+    // reads them in free skate, and the device parses this file whole at every world load. The career bake (Phase 5
+    // C3) puts each challenge's racers in its own row.
+    let profiles_path = dir.join("skater_profiles.json");
+    let mut profiles = json(&profiles_path)?;
+    if let Some(map) = profiles.as_object_mut() {
+        map.remove("ai_characters");
+    }
+    files.push(File { path: "private/living_world/skater_profiles.json".into(), bytes: serde_json::to_vec(&profiles).map_err(|e| e.to_string())? });
+
+    let path = dir.join("navmesh.bin");
+    let navmesh = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    files.push(File { path: "private/living_world/navmesh.bin".into(), bytes: populated_navmesh(&navmesh).map_err(|e| format!("navmesh.bin: {e}"))? });
     let mut copy = |name: &str| -> Result<(), String> {
         let path = dir.join(name);
         files.push(File { path: format!("private/living_world/{name}"), bytes: std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))? });
         Ok(())
     };
     copy("roads.bin")?;
-    copy("skater_profiles.json")?;
-    copy("navmesh.bin")?;
     // The plugin waypoint groups and the hand prop models' index.
     copy("waypoints.json")?;
     copy("hand_props.json")?;
@@ -272,4 +286,58 @@ fn rigid_triangles(glb: &Path) -> Result<Vec<u8>, String> {
         }
     }
     Ok(bytes)
+}
+
+/// The export's navmesh with the three populated districts only, byte for byte (`skate_data::ped_nav` documents the
+/// format): no pedestrian walks on the DLC maps (they have no census), and the game reads this file whole at every
+/// world load, so theirs would only take memory (2.7 MB).
+fn populated_navmesh(b: &[u8]) -> Result<Vec<u8>, String> {
+    let word = |at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize).ok_or("truncated");
+    let count = word(12)?;
+    let (mut at, mut kept, mut body) = (16, 0u32, Vec::new());
+    for _ in 0..count {
+        let start = at;
+        let name_len = usize::from(*b.get(at).ok_or("truncated")?);
+        let name = b.get(at + 1..at + 1 + name_len).ok_or("truncated")?;
+        // The agent's four floats, then the vertices, then the polygons (12 bytes and a neighbour an edge).
+        at += 1 + name_len + 16;
+        at += 4 + 12 * word(at)?;
+        let polygons = word(at)?;
+        at += 4;
+        for _ in 0..polygons {
+            at += 12 + 4 * (word(at + 4)? & 0xFFFF);
+        }
+        if DISTRICTS.iter().any(|d| d.as_bytes().eq_ignore_ascii_case(name)) {
+            body.extend_from_slice(b.get(start..at).ok_or("truncated")?);
+            kept += 1;
+        }
+    }
+    if at != b.len() {
+        return Err(format!("{} bytes, its districts end at {at}", b.len()));
+    }
+    Ok([&b[..12], &kept.to_le_bytes(), &body].concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skate_data::ped_nav;
+
+    /// The DLC maps' navmeshes go; the districts' stay as they are.
+    #[test]
+    fn only_the_populated_districts_keep_a_navmesh() {
+        let mesh = |x: f32| skate_core::living_world::peds::NavMeshInput {
+            agent: [0.35, 1.6, 0.0, 0.0],
+            polygons: vec![
+                skate_core::living_world::peds::NavPolyInput { verts: vec![[x, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]], neighbours: vec![None, Some(1), None], area: 1 },
+                skate_core::living_world::peds::NavPolyInput { verts: vec![[x, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]], neighbours: vec![Some(0), None, None, None], area: 2 },
+            ],
+        };
+        let entry = |n: &str, x: f32| (n.to_owned(), mesh(x));
+        let disc = ped_nav::write(&[entry("DownTown", 1.0), entry("Industrial", 2.0), entry("University", 3.0)]);
+        let all = ped_nav::write(&[entry("AGPark", 9.0), entry("DownTown", 1.0), entry("Industrial", 2.0), entry("SanitariumDLC", 8.0), entry("University", 3.0), entry("Zen", 7.0)]);
+        assert_eq!(populated_navmesh(&all).unwrap(), disc);
+        assert_eq!(populated_navmesh(&disc).unwrap(), disc);
+        assert!(populated_navmesh(&all[..all.len() - 3]).is_err());
+    }
 }

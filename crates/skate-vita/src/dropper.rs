@@ -98,7 +98,15 @@ pub(crate) struct CatalogDraws {
     failed: std::collections::HashSet<String>,
     /// The markers (`catalog.json` `markers`): mesh index and pass intensities by marker row, loaded at the first
     /// frame that has one; None before.
-    markers: Option<HashMap<String, (usize, [f32; 2], [f32; 4])>>,
+    markers: Option<EditorMarkers>,
+}
+
+/// The catalogue's marker shapes and colours; `rows`: each marker row's mesh index, intensities and fade.
+#[cfg(target_os = "vita")]
+pub(crate) struct EditorMarkers {
+    rows: HashMap<String, (usize, [f32; 2], [f32; 4])>,
+    pub meshes: Vec<(Vec<[f32; 5]>, Vec<u16>)>,
+    pub colours: Vec<(vita_pack::texture::Texture, vita_pack::texture::Texture)>,
 }
 
 #[cfg(target_os = "vita")]
@@ -163,12 +171,12 @@ impl CatalogDraws {
     /// intensity (NOT RETAIL YET: retail's editor passes the indicator a style override not traced, `82866AD8`); in
     /// play (the teleporters' starts) with the row style's fade on view depth, its far end x10 on a park map as the
     /// teleporter icons': hidden up close, as the skater walks in. `camera`: the play camera (world matrix, -z ahead).
-    pub(crate) fn markers(&mut self, scene: &mut Scene, frame: &DropperFrame, camera: &Mat4, out: &mut Vec<MarkerInstance>) {
+    pub(crate) fn markers(&mut self, frame: &DropperFrame, camera: &Mat4, out: &mut Vec<MarkerInstance>) {
         out.clear();
         if frame.markers.is_empty() {
             return;
         }
-        let markers = self.markers.get_or_insert_with(|| load_markers(scene));
+        let markers = &self.markers.get_or_insert_with(load_markers).rows;
         let (eye, forward) = (camera.w_axis.truncate(), -camera.z_axis.truncate().normalize_or_zero());
         for (key, placement, colour) in &frame.markers {
             let Some(&(mesh, [front, back], mut fade)) = markers.get(key) else { continue };
@@ -186,6 +194,11 @@ impl CatalogDraws {
         }
     }
 
+    /// The shapes `markers`' instances index, once it has had a marker (the caller gives them to the scene).
+    pub(crate) fn marker_shapes(&self) -> Option<&EditorMarkers> {
+        self.markers.as_ref()
+    }
+
     /// A new world: the scene's catalogue items are freed.
     pub(crate) fn clear(&mut self, scene: &mut Scene) {
         self.keys.clear();
@@ -197,9 +210,9 @@ impl CatalogDraws {
 /// The catalogue's markers into the scene: one ribbon mesh per marker row, the colours in `MARKER_*` order (blue,
 /// green, red); returns each row's mesh index and intensities.
 #[cfg(target_os = "vita")]
-fn load_markers(scene: &mut Scene) -> HashMap<String, (usize, [f32; 2], [f32; 4])> {
+fn load_markers() -> EditorMarkers {
     let read = |rel: &str| skate_data::vfs::read(&std::path::Path::new(crate::packs::ROOT).join(rel)).ok();
-    let Some(catalog) = read(&format!("{DIR}/catalog.json")).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return HashMap::new() };
+    let Some(catalog) = read(&format!("{DIR}/catalog.json")).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return EditorMarkers { rows: HashMap::new(), meshes: Vec::new(), colours: Vec::new() } };
     let (mut rows, mut meshes) = (HashMap::new(), Vec::new());
     for (key, row) in catalog["markers"].as_object().into_iter().flatten() {
         let offset: [f32; 3] = std::array::from_fn(|k| row["offset"][k].as_f64().unwrap_or(0.0) as f32);
@@ -217,8 +230,7 @@ fn load_markers(scene: &mut Scene) -> HashMap<String, (usize, [f32; 2], [f32; 4]
         .filter_map(|c| Some((texture(&catalog["marker_colours"][c]["front"])?, texture(&catalog["marker_colours"][c]["background"])?)))
         .collect();
     println!("object dropper markers: {} meshes, {} colours", meshes.len(), colours.len());
-    scene.load_markers(&meshes, &colours);
-    rows
+    EditorMarkers { rows, meshes, colours }
 }
 
 /// The park spans of the frame's hidden pieces, sorted for the park draw.

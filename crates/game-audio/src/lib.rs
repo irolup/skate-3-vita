@@ -7,6 +7,7 @@ mod emitters;
 mod prefetch;
 mod prop_sounds;
 pub use prop_sounds::{enabled as prop_sounds_enabled, set_enabled as set_prop_sounds};
+pub use prefetch::set_room as set_bank_worker_room;
 pub use prefetch::set_thread_init as set_bank_worker_init;
 pub mod frontend_marker;
 mod frontend;
@@ -117,7 +118,7 @@ mod pack_tests {
             native.frame(&library, crate::native::FrameInput {
             props: &mut Vec::new(),
                 riding: &riding, steps: 1, listener: None, cuts: (0, 0), overstep: 0.0, game_dt: 1.0 / 60.0, real_dt: 1.0 / 60.0, silenced: false,
-                frontend: requests, teleport: None, map: None,
+                frontend: requests, teleport: None, bloom: 0.0, map: None,
             });
             native.render(&mut block);
             peak = block.iter().fold(peak, |m, x| m.max(x.abs()));
@@ -126,6 +127,43 @@ mod pack_tests {
         eprintln!("front-end Splice sounds started: {started:?}, peak {peak:.3}");
         assert!(started.contains(&235) && started.contains(&237) && started.contains(&236), "{started:?}");
         assert!(peak > 0.01, "the sounds are audible (peak {peak})");
+    }
+
+    /// The highlight reel's whoosh from the baked pack: heard while the white rises and clears, silent without it.
+    #[test]
+    #[ignore = "requires SKATE_SOUND_PAK (the user's baked sound.pak)"]
+    fn the_white_transition_is_heard() {
+        let bytes = std::fs::read(std::env::var_os("SKATE_SOUND_PAK").expect("set SKATE_SOUND_PAK")).unwrap();
+        let root = Path::new("vfs:/assets");
+        for (path, data) in vita_pack::files::from_pack(&bytes).unwrap() {
+            skate_data::vfs::mount(root.join(path), data);
+        }
+        let library = Library::load(root).unwrap();
+        let riding = skate_sim::AudioRiding::default();
+        // The peak of each quarter second: a second before, the rise (1 s), the clearing (1 s), two seconds after.
+        let run = |on: bool| -> Vec<f32> {
+            let mut native = crate::native::Native::start(&library).unwrap();
+            let mut block = [0.0f32; 1600];
+            let mut peaks = vec![0.0f32; 20];
+            for tick in 0..300usize {
+                let t = tick as f32 / 60.0 - 1.0;
+                let bloom = if on { (1.0 - (t - 1.0).abs()).max(0.0) } else { 0.0 };
+                native.frame(&library, crate::native::FrameInput {
+                    props: &mut Vec::new(),
+                    riding: &riding, steps: 1, listener: None, cuts: (0, 0), overstep: 0.0, game_dt: 1.0 / 60.0, real_dt: 1.0 / 60.0, silenced: false,
+                    frontend: &[], teleport: None, bloom, map: None,
+                });
+                native.render(&mut block);
+                peaks[tick / 15] = block.iter().fold(peaks[tick / 15], |m, x| m.max(x.abs()));
+            }
+            peaks
+        };
+        let (quiet, heard) = (run(false), run(true));
+        eprintln!("without {quiet:.3?}\nwith    {heard:.3?}");
+        let loudest = |p: &[f32]| p.iter().fold(0.0f32, |m, x| m.max(*x));
+        assert!(loudest(&quiet) < 0.001 && loudest(&heard[..4]) < 0.001);
+        assert!(loudest(&heard[4..12]) > 0.01);
+        assert!(loudest(&heard[18..]) < 0.25 * loudest(&heard), "it ends after the white");
     }
 
     /// The zone beds from the baked packs: standing in University's mountain zone the bed fades in;
@@ -157,7 +195,7 @@ mod pack_tests {
             native.frame(&library, crate::native::FrameInput {
             props: &mut Vec::new(),
                 riding: &riding, steps: 1, listener: None, cuts: (0, 0), overstep: 0.0, game_dt: 1.0 / 60.0, real_dt: 1.0 / 60.0, silenced: false,
-                frontend: &[], teleport: None, map: Some(("University", 1)),
+                frontend: &[], teleport: None, bloom: 0.0, map: Some(("University", 1)),
             });
             native.render(&mut block);
             if tick % 60 == 59 {
@@ -206,7 +244,7 @@ mod pack_tests {
             native.frame(&library, crate::native::FrameInput {
             props: &mut Vec::new(),
                 riding: &riding, steps: 1, listener: Some(listener), cuts: (0, 0), overstep: 0.0, game_dt: 1.0 / 60.0, real_dt: 1.0 / 60.0, silenced: false,
-                frontend: &[], teleport: None, map: Some(("University", 1)),
+                frontend: &[], teleport: None, bloom: 0.0, map: Some(("University", 1)),
             });
             native.render(&mut block);
             if tick % 60 == 59 {
@@ -248,7 +286,7 @@ mod pack_tests {
             native.frame(&library, crate::native::FrameInput {
             props: &mut Vec::new(),
                 riding: &riding, steps: 1, listener: Some(listener), cuts: (0, 0), overstep: 0.0, game_dt: 1.0 / 60.0, real_dt: 1.0 / 60.0, silenced: false,
-                frontend: &[], teleport: None, map: Some(("University", 1)),
+                frontend: &[], teleport: None, bloom: 0.0, map: Some(("University", 1)),
             });
             native.render(&mut block);
             if tick % 60 == 59 {

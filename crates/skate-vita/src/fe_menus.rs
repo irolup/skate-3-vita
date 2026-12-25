@@ -3,11 +3,12 @@
 //! and its textures from ui.pak), uploads the textures a few per frame and runs on the main thread while open.
 //! It is the pause menu (R2c): it opens whenever the game enters the pause screen (the M9 crossbar shows while it
 //! loads and when it is missing or failed), with the Vita's layout and settings (`vita_menus`).
+use skate_ui::fe::menu_stage::Photo;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
-use skate_ui::fe::menu_stage::{MenuStage, APT_START, PAUSE_ROOTS};
+use skate_ui::fe::menu_stage::{MenuStage, APT_START, CREATE_PACK_ROOTS, PAUSE_ROOTS};
 use skate_ui::fe::retail_menu_movies::RetailMenuMovies;
 use vita_render::apt::Apt;
 
@@ -32,6 +33,8 @@ pub struct Loaded {
     stage: MenuStage,
     textures: Vec<Texture>,
     worlds: Worlds,
+    /// Every pro and other skater of the profiles, for Free Play's list.
+    playable: Vec<skate_ui::fe::spawn_skater_host::Playable>,
 }
 
 /// What a frame of the open menu asks of the game.
@@ -42,12 +45,22 @@ pub struct Update {
     pub choices: Vec<Choice>,
     /// The player changed a setting (the game's settings were updated).
     pub settings_changed: bool,
+    /// The street sweeper code: every moved object back to its place.
+    pub objects_reset: bool,
     /// Challenge Map locations picked: their map (`packs::WORLDS` name) and locator matrix.
     pub teleports: Vec<(String, String, [[f32; 4]; 4])>,
+    /// Phase 5 C11: challenges signed up from the Challenge Map, with the map and spot to go to first (None: in place).
+    pub sign_ups: Vec<(String, Option<(String, [[f32; 4]; 4])>)>,
+    /// Phase 5 CM4: challenges whose Teleport was picked (their sign-up spot), the player only goes there.
+    pub challenge_teleports: Vec<(String, Option<(String, [[f32; 4]; 4])>)>,
     /// Call Skater (FE 62): a character key to call (true) or dismiss (false), in order.
     pub skater_calls: Vec<(String, bool)>,
+    /// Free Play (FE 62): the skater picked to ride as.
+    pub set_player: Option<skate_core::spawn_skater::Skater>,
     /// Unlocks granted (Extras codes), for the unlock store.
     pub unlocks: Vec<(skate_core::unlocks::UnlockKind, String)>,
+    /// Challenges an Extras code activates, for the career.
+    pub challenges: Vec<String>,
     /// The skater the player left the customisation with.
     pub cac: Option<skate_core::skater_record::SkaterRecord>,
     /// Text the game asked for and the player typed: (callback, text) (Save Park's name).
@@ -67,6 +80,8 @@ pub const PARK_NAME: &str = "park.name";
 /// The team screen's keyboards: the team's name, a member's (the member's index after the dot).
 pub const TEAM_NAME: &str = "team.name";
 pub const MEMBER_NAME: &str = "team.member.";
+/// The popup callback of a career graph's question.
+pub const CAREER_ASK: &str = "engine:career.ask";
 pub const PARK_OVERWRITE: &str = "park.overwrite";
 /// My Parks' question before loading over unsaved edits.
 pub const PARK_LOAD: &str = "park.load";
@@ -74,6 +89,8 @@ pub const PARK_LOAD: &str = "park.load";
 pub const PARK_DIRTY: &str = "park.dirty";
 /// My Parks' question before deleting a saved park.
 pub const PARK_DELETE: &str = "park.delete";
+/// Phase 5 C11f F4: the New Career warning's callback.
+pub const NEW_CAREER: &str = "career.new";
 
 pub enum FeMenus {
     /// Waiting for ui.pak.
@@ -100,6 +117,8 @@ pub struct Ready {
     thumbs: Vec<String>,
     thumbs_missing: Vec<String>,
     worlds: Worlds,
+    /// Every pro and other skater of the profiles, for Free Play's list.
+    playable: Vec<skate_ui::fe::spawn_skater_host::Playable>,
     /// Seconds left of the closing outro.
     closing: f32,
     /// The retail loading screen (FE 52) runs for this load (`set_loading`), and whether the game still loads.
@@ -113,11 +132,32 @@ pub struct Ready {
     dropper_list: Vec<(usize, bool)>,
     /// The stage runs over the game (the teleporter prompt or its confirm popup; `hud`).
     hud: bool,
+    /// Phase 5 C6: the challenge screens' movies are loaded (`load_challenge_screens`), the textures they brought that
+    /// are still to upload (read from the pack when their turn comes) and the ones uploaded (taken off on unload), and the
+    /// sign-up prompt's overlay state (2 teleporter, 1 challenge, 5 own the spot).
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))]
+    challenge_screens: bool,
+    /// The worker preparing the challenge screens (the poster waited 3 s on the main thread for them).
+    challenge_job: Option<(std::sync::mpsc::Receiver<skate_ui::fe::retail_menu_movies::ExtendDone>, Instant)>,
+    challenge_pending: Vec<(String, [u32; 2])>,
+    /// A challenge runs (`set_gameplay_uploads`): their textures upload one a frame, not four (card reads on the main
+    /// thread stalled the game at a lesson's start, device 28 Nov).
+    gentle_uploads: bool,
+    challenge_images: Vec<String>,
+    signup_state: i32,
+    /// The challenge pick popup's last answer (Phase 5 C7), taken by `take_challenge_pick`.
+    challenge_pick: Option<i32>,
+    /// A career question's last answer (Phase 5 C11b: the graphs' Yes / No), taken by `take_career_answer`.
+    career_answer: Option<i32>,
     /// The system keyboard the text entry (Extras > Enter Cheat Code) opens.
     #[cfg(target_os = "vita")]
     keyboard: vita_platform::ime::Keyboard,
     /// The keyboard is up for the game itself (its callback), not for the stage's text entry.
     own_entry: Option<String>,
+    /// The boot flow's keyboard answer (callback, text; None = cancelled), taken by `take_boot_text`.
+    boot_text: Option<(String, Option<String>)>,
+    /// The team screen's effects over the game (the forced logo pick), taken by `take_team_effects`.
+    hud_team: Vec<skate_core::team::Effect>,
     stats: Stats,
 }
 
@@ -136,6 +176,16 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     skate_data::vfs::read(&Path::new(ROOT).join(path)).map_err(|e| format!("{path}: {e}"))
 }
 
+/// The closed screens' APT garbage freed now, before gameplay needs the memory (`MenuStage::collect_garbage`); a line
+/// for the log.
+fn collect(stage: &mut MenuStage) -> String {
+    let (before, started) = (heap(), Instant::now());
+    match stage.collect_garbage() {
+        Ok(()) => format!("APT collection freed {} KiB in {:.1} ms", before.saturating_sub(heap()) / 1024, started.elapsed().as_secs_f32() * 1000.0),
+        Err(e) => format!("APT collection failed: {e}"),
+    }
+}
+
 fn heap() -> usize {
     crate::alloc::large_blocks().0 + crate::alloc::small_blocks()
 }
@@ -144,7 +194,12 @@ fn load(settings: Settings, worlds: Worlds) -> Result<Loaded, String> {
     let started = Instant::now();
     let heap_before = heap();
     let read_set = |p: &str| read(&format!("{SET}/{p}"));
-    let movies = RetailMenuMovies::read_lean(&read_set, Some(&PAUSE_ROOTS))?;
+    // The Skate.Create Upgrade Pack (its maps are on the card): its replay editor and help come along (Phase 5 CD).
+    let mut roots: Vec<&str> = PAUSE_ROOTS.to_vec();
+    if crate::packs::on_card("BackLotParkDLC") {
+        roots.extend(CREATE_PACK_ROOTS);
+    }
+    let movies = RetailMenuMovies::read_lean(&read_set, Some(&roots))?;
     let set_ms = started.elapsed().as_secs_f32() * 1000.0;
     for (key, e) in &movies.failures {
         println!("FE_MENUS movie {key}: {e}");
@@ -155,11 +210,12 @@ fn load(settings: Settings, worlds: Worlds) -> Result<Loaded, String> {
     let mut stage = MenuStage::boot_with(movies, &read, &mut |c| crate::vita_menus::customize(c, &worlds))?;
     crate::vita_menus::register(&mut stage.menus.registry, &settings);
     // Challenge Map locations in the worlds the Vita has can be travelled to; the others stay greyed.
-    let travel = stage.register_teleports(&|map| crate::packs::WORLDS.contains(&map));
+    let travel = stage.register_teleports(&|map| crate::packs::WORLDS.contains(&map) && crate::packs::on_card(map));
     println!("FE_MENUS challenge map: {travel} locations to travel to");
     // Call Skater lists the pros of the living world's skater profiles (living.pak); none without it.
     let callable = read(PROFILES).map(|b| skate_ui::fe::spawn_skater_host::callable(&b)).unwrap_or_default();
     println!("FE_MENUS call skater: {} pros", callable.len());
+    let playable = read(PROFILES).map(|b| skate_ui::fe::spawn_skater_host::playable(&b)).unwrap_or_default();
     stage.set_callable(callable, crate::settings::CALLED_SKATERS as usize);
     let boot_ms = booted.elapsed().as_secs_f32() * 1000.0;
     let heap_stage = heap();
@@ -182,7 +238,38 @@ fn load(settings: Settings, worlds: Worlds) -> Result<Loaded, String> {
         stage.object_summary(),
         (heap() as isize - heap_before as isize) / 1024,
     );
-    Ok(Loaded { stage, textures, worlds })
+    Ok(Loaded { stage, textures, worlds, playable })
+}
+
+impl Ready {
+    /// Installs the challenge screens once the worker is done (the main thread's share: link results and the texture
+    /// queue).
+    fn poll_challenge_job(&mut self) {
+        let Some((rx, started)) = self.challenge_job.as_ref() else { return };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                println!("FE_MENUS challenge screens: the worker ended without a result");
+                self.challenge_job = None;
+                return;
+            }
+        };
+        let started = *started;
+        self.challenge_job = None;
+        let before = heap();
+        let installed = Instant::now();
+        match self.stage.finish_challenge_screens(done) {
+            Ok(images) => {
+                println!("FE_MENUS challenge screens loaded in {:.0} ms (install {:.0} ms): {} images; heap +{} KiB",
+                    started.elapsed().as_secs_f32() * 1000.0, installed.elapsed().as_secs_f32() * 1000.0, images.len(),
+                    (heap() as isize - before as isize) / 1024);
+                self.challenge_pending.extend(images);
+                self.challenge_screens = true;
+            }
+            Err(e) => println!("FE_MENUS challenge screens: {e}"),
+        }
+    }
 }
 
 impl FeMenus {
@@ -199,16 +286,21 @@ impl FeMenus {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("fe-load".into())
-            .stack_size(4 * 1024 * 1024)
+            .stack_size(crate::LOADER_STACK)
             .spawn(move || {
                 crate::alloc::tag_thread("load");
                 let _ = vita_platform::vita::pin_current_thread(2);
+                // Loaders yield to the window builder (150) and the render thread (140).
+                vita_platform::vita::set_current_thread_priority(175);
                 let _ = tx.send(load(settings, worlds));
-            })
-            .expect("spawn the front-end loader");
-        *self = FeMenus::Loading(rx);
+            });
+        // No memory for its stack: the menus stay idle and are asked again.
+        match spawned {
+            Ok(_) => *self = FeMenus::Loading(rx),
+            Err(e) => println!("FE_MENUS: loader not started: {e}"),
+        }
     }
 
     /// Loaded and every texture uploaded.
@@ -255,17 +347,28 @@ impl FeMenus {
                         thumbs: Vec::new(),
                         thumbs_missing: Vec::new(),
                         worlds: loaded.worlds,
+                        playable: loaded.playable,
                         closing: 0.0,
                         replay: false,
                         replay_choices: Vec::new(),
                         dropper: false,
                         dropper_list: Vec::new(),
                         hud: false,
+                        challenge_screens: false,
+                        challenge_job: None,
+                        challenge_pending: Vec::new(),
+                        gentle_uploads: false,
+                        challenge_images: Vec::new(),
+                        signup_state: 2,
+                        challenge_pick: None,
+                        career_answer: None,
                         loading_screen: false,
                         load_wanted: false,
                         #[cfg(target_os = "vita")]
                         keyboard: Default::default(),
                         own_entry: None,
+                        boot_text: None,
+                        hud_team: Vec::new(),
                         stats: Stats::default(),
                     }))
                 }
@@ -280,6 +383,22 @@ impl FeMenus {
                 apt.add_texture(&key, w, h, &bytes);
                 if r.pending.is_empty() {
                     println!("FE_MENUS textures uploaded; heap {} KiB", heap() / 1024);
+                }
+            }
+            // The challenge screens' textures (loaded on demand): read from the pack as their turn comes.
+            for _ in 0..if r.gentle_uploads { 1 } else { UPLOADS_PER_FRAME } {
+                let Some((key, [w, h])) = r.challenge_pending.pop() else { break };
+                if apt.has_texture(&key) {
+                    continue;
+                }
+                let mut bytes = crate::alloc::SCRATCH.lock().unwrap();
+                match skate_data::vfs::read_into(&Path::new(ROOT).join(format!("{SET}/{key}")), &mut bytes) {
+                    Ok(()) if bytes.len() == w as usize * h as usize * 4 => {
+                        apt.add_texture(&key, w, h, &bytes);
+                        r.challenge_images.push(key);
+                    }
+                    Ok(()) => println!("FE_MENUS challenge image {key}: {} bytes, the set says {w} x {h}", bytes.len()),
+                    Err(e) => println!("FE_MENUS challenge image {key}: {e}"),
                 }
             }
             // The closing outro and the loading screen share the one update a frame.
@@ -304,13 +423,15 @@ impl FeMenus {
                 }
                 if r.loading_screen && !r.load_wanted && !r.stage.load_active() {
                     r.loading_screen = false;
-                    println!("FE_MENUS loading screen done; heap {} KiB", heap() / 1024);
+                    let collected = collect(&mut r.stage);
+                    println!("FE_MENUS loading screen done; heap {} KiB, {collected}", heap() / 1024);
                 }
                 if closing && r.closing <= 0.0 {
                     for key in r.named.drain(..).chain(r.thumbs.drain(..)) {
                         apt.remove_texture(&key);
                     }
-                    println!("FE_MENUS closed; heap {} KiB, {}", heap() / 1024, r.stage.object_summary());
+                    let collected = collect(&mut r.stage);
+                    println!("FE_MENUS closed; heap {} KiB, {collected}, {}", heap() / 1024, r.stage.object_summary());
                 }
             }
         }
@@ -334,6 +455,36 @@ impl FeMenus {
         }
     }
 
+    /// Menu facts from the game (Phase 5 C5: the career's).
+    pub fn set_menu_facts(&mut self, facts: Vec<(String, f64)>) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_facts(facts);
+        }
+    }
+
+    /// The Challenge Map's debug "All" tab shows (the `dev-start` test scripts only).
+    pub fn set_debug_menus(&mut self, on: bool) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_debug_menus(on);
+        }
+    }
+
+    /// The Challenge Map's challenge rows (Phase 5 C11); None when they did not change.
+    pub fn set_challenges(&mut self, active: &dyn Fn(&str) -> bool, passed: &dyn Fn(&str) -> bool,
+        can_sign_up: &dyn Fn(&str) -> bool) -> Option<usize> {
+        match self {
+            FeMenus::Ready(r) => r.stage.set_challenges(active, passed, can_sign_up),
+            _ => None,
+        }
+    }
+
+    /// The Skate Profile's progression page, for the career to fill.
+    pub fn with_profile_data(&mut self, f: impl FnOnce(&mut skate_core::offline_profile::ProfileData)) {
+        if let FeMenus::Ready(r) = self {
+            f(r.stage.profile_data_mut());
+        }
+    }
+
     /// The career stats the loading screen's Stats panel shows from its next open, and the Units setting.
     pub fn set_career_stats(&mut self, stats: &skate_core::career_stats::CareerStats, imperial: bool) {
         if let FeMenus::Ready(r) = self {
@@ -346,13 +497,21 @@ impl FeMenus {
         matches!(self, FeMenus::Ready(r) if r.loading_screen)
     }
 
+    /// The FE fader's alpha (0 with no front end): retail refuses the instant replay while it is above 0.
+    pub fn fade_alpha(&self) -> f32 {
+        match self {
+            FeMenus::Ready(r) => r.stage.fade_alpha(),
+            _ => 0.0,
+        }
+    }
+
     /// The loading screen covers the world (the fader black or FE 52 up): black under the menus, not the world.
     pub fn loading_covered(&self) -> bool {
         matches!(self, FeMenus::Ready(r) if r.loading_screen && r.stage.load_covered())
     }
 
     /// Opens the pause menu (retail Start), or the main menu, with the game's current settings and saved replays.
-    pub fn open(&mut self, settings: &Settings, replays: &[String], main: bool, park: bool) {
+    pub fn open(&mut self, settings: &Settings, replays: &[String], main: bool, park: bool, free_play: bool) {
         if let FeMenus::Ready(r) = self {
             if !r.shown {
                 // The pause menu over a park editor: the editor closed first (825CB440); its screen goes now, its outro
@@ -362,7 +521,7 @@ impl FeMenus {
                     r.stage.remove_popups(crate::dropper::RESET_POPUP);
                     r.dropper = false;
                 }
-                crate::vita_menus::set_main_menu(&mut r.stage.menus.context, main, park);
+                crate::vita_menus::set_main_menu(&mut r.stage.menus.context, main, park, free_play);
                 r.stage.closable = !main;
                 crate::vita_menus::write_settings(&mut r.stage.menus.registry, settings);
                 crate::vita_menus::set_facts(&mut r.stage.menus.context, settings);
@@ -383,6 +542,11 @@ impl FeMenus {
             FeMenus::Ready(r) if r.shown => r.stage.trick_guide_demo().map(|(a, t)| (a.to_owned(), t)),
             _ => None,
         }
+    }
+
+    /// The replay screen in use is the Create pack's (the edit channels).
+    pub fn replay_channels(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if r.stage.replay_channels())
     }
 
     /// The game's replay this frame (None: no replay open): the retail replay screen (FE 12, its help FE 13) on the
@@ -485,8 +649,43 @@ impl FeMenus {
         }
     }
 
+    /// Phase 5 C12: what the Music Player (FE 26) shows when it opens.
+    pub fn set_music(&mut self, playlist: Vec<u32>, mode: skate_core::music_player::MusicMode, volume: f32, playing: Option<u32>) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_music(playlist, mode, volume, playing);
+        }
+    }
+
+    /// The soundtrack's song count as the menus name it (0 before they load).
+    pub fn music_songs(&self) -> u32 {
+        match self {
+            FeMenus::Ready(r) => r.stage.music_songs() as u32,
+            _ => 0,
+        }
+    }
+
+    /// The songs the Music Player lists: the player's own, then the first `soundtrack` of the soundtrack's. False before
+    /// the menus have loaded.
+    pub fn set_music_list(&mut self, own: &[crate::soundtrack::OwnName], soundtrack: usize) -> bool {
+        match self {
+            FeMenus::Ready(r) => {
+                r.stage.set_music_list(own, soundtrack);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What the Music Player asked since the last call, and its playlist as it stands.
+    pub fn take_music_actions(&mut self) -> (Vec<skate_ui::fe::music_player_host::MusicPlayerAction>, Vec<u32>) {
+        match self {
+            FeMenus::Ready(r) => (r.stage.take_music_actions(), r.stage.music_playlist().to_vec()),
+            _ => Default::default(),
+        }
+    }
+
     /// The HUD phone's skate.Park rows: the font and strings (None until the menus have loaded).
-    pub fn phone_text(&self) -> Option<(&skate_ui::fe::apt_text::Font, &str, &str)> {
+    pub fn phone_text(&self) -> Option<(&skate_ui::fe::apt_text::Font, [&str; 5])> {
         match self {
             FeMenus::Ready(r) => r.stage.phone_text(),
             _ => None,
@@ -540,6 +739,125 @@ impl FeMenus {
             }
             #[cfg(not(target_os = "vita"))]
             let _ = (r, callback, title_id, text, max);
+        }
+    }
+
+    /// Phase 5 C11f: the new career's welcome screen (FE 9, FE 10); `available` tells whether the stage has its movie.
+    pub fn welcome(&mut self) -> Option<&mut skate_ui::fe::welcome_host::WelcomeScreen> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.welcome()),
+            _ => None,
+        }
+    }
+
+    /// Phase 5 C11f: the movie player's skip prompt (retail's fmv_popup chyron).
+    pub fn set_movie_skip(&mut self, shown: bool) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_movie_skip(shown);
+        }
+    }
+
+    /// Phase 5 C11f: FE 11 Coach Frank's question.
+    pub fn coach_frank(&mut self) -> Option<&mut skate_ui::fe::welcome_host::CoachFrankScreen> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.coach_frank()),
+            _ => None,
+        }
+    }
+
+    /// Phase 5 C11f: FE 67 FirstTeamMember.
+    pub fn first_team_member(&mut self) -> Option<&mut skate_ui::fe::welcome_host::FirstTeamMemberScreen> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.first_team_member()),
+            _ => None,
+        }
+    }
+
+    /// A Challenge Map location's teleport (its world and locator), as the map's own picks use (the boot flow's start).
+    pub fn location(&self, key: &str) -> Option<(String, [[f32; 4]; 4])> {
+        match self {
+            FeMenus::Ready(r) => r.stage.teleport(key).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Phase 5 C11f: the keyboard for the boot flow (the team name), over the game; the answer comes from
+    /// `take_boot_text`. False when no keyboard opens (the flow takes the default).
+    pub fn ask_boot_text(&mut self, callback: &str, title_id: &str, text: &str, max: usize) -> bool {
+        let FeMenus::Ready(r) = self else { return false };
+        #[cfg(target_os = "vita")]
+        {
+            let title = r.stage.text(title_id);
+            let opened = r.keyboard.open_with(&title, text, max);
+            println!("FE_MENUS boot keyboard for {callback} ({title:?}): {}", if opened { "open" } else { "refused" });
+            if opened {
+                r.own_entry = Some(callback.into());
+            }
+            opened
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            let _ = (r, callback, title_id, text, max);
+            false
+        }
+    }
+
+    /// Phase 5 C11f: the welcome screen is on a camera page: the game plays the previews.
+    pub fn camera_preview_wanted(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if !r.stage.failed && r.stage.camera_preview_wanted())
+    }
+
+    /// The previews' video texture key once a picture is ready (None: the movie's black boxes).
+    pub fn set_camera_preview(&mut self, key: Option<String>) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_camera_preview(key);
+        }
+    }
+
+    /// A string id in the menus' language (empty before the front end is up).
+    pub fn text(&self, id: &str) -> String {
+        match self {
+            FeMenus::Ready(r) => r.stage.text(id),
+            _ => String::new(),
+        }
+    }
+
+    /// The boot flow's keyboard answered: its callback and the text (None: cancelled).
+    pub fn take_boot_text(&mut self) -> Option<(String, Option<String>)> {
+        match self {
+            FeMenus::Ready(r) => r.boot_text.take(),
+            _ => None,
+        }
+    }
+
+    /// `take_boot_text` for one callback only.
+    pub fn take_boot_text_for(&mut self, callback: &str) -> Option<Option<String>> {
+        match self {
+            FeMenus::Ready(r) if r.boot_text.as_ref().is_some_and(|(c, _)| c == callback) => r.boot_text.take().map(|(_, t)| t),
+            _ => None,
+        }
+    }
+
+    /// The keyboard is up (the game's pad stays quiet).
+    pub fn boot_keyboard_open(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if r.own_entry.is_some())
+    }
+
+    /// Phase 5 C11f: opens the forced logo pick (FE 63) over the game; false without its movie.
+    pub fn open_forced_logo(&mut self, name: String, members: Vec<String>) -> bool {
+        self.open_team(skate_core::team::Team::forced_logo(name, members, Vec::new()))
+    }
+
+    /// The team screen is still on the stage (open or in its outro).
+    pub fn team_screen_alive(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if r.stage.team_screen_alive())
+    }
+
+    /// The team screen's effects since the last call, from the screen running over the game (the forced pick's logo).
+    pub fn take_team_effects(&mut self) -> Vec<skate_core::team::Effect> {
+        match self {
+            FeMenus::Ready(r) => std::mem::take(&mut r.hud_team),
+            _ => Vec::new(),
         }
     }
 
@@ -612,11 +930,54 @@ impl FeMenus {
         }
     }
 
+    /// The skaters Free Play lists: the unlocked ones whose model is on the card (`all_open`: the unlock-all setting).
+    pub fn sync_playable(&mut self, unlocks: &skate_core::unlocks::UnlockStore, all_open: bool) {
+        if let FeMenus::Ready(r) = self {
+            let has = |key: &str| skate_data::vfs::is_file(&std::path::Path::new(crate::packs::ROOT).join(crate::free_play::model(key)));
+            let list = crate::free_play::unlocked(&r.playable, unlocks, all_open, has);
+            println!("FREE PLAY {} of {} skaters listed", list.len(), r.playable.len());
+            r.stage.set_playable(list);
+        }
+    }
+
+    /// A character's record name (its unlock and stance).
+    pub fn character_record(&self, key: &str) -> Option<String> {
+        match self {
+            FeMenus::Ready(r) => r.playable.iter().find(|p| p.key == key).map(|p| p.record.clone()),
+            _ => None,
+        }
+    }
+
+    /// Free Play's skater list is up: its highlighted skater (None: a header, or nothing yet).
+    pub fn free_play_picker(&self) -> Option<Option<skate_core::spawn_skater::Skater>> {
+        match self {
+            FeMenus::Ready(r) if r.shown && r.stage.free_play_picker() => Some(r.stage.free_play_preview().cloned()),
+            _ => None,
+        }
+    }
+
     pub fn open_cac(&mut self, screen: skate_core::cac::Cac, cash: u32) -> bool {
         match self {
             FeMenus::Ready(r) => r.stage.open_cac(screen, cash),
             _ => false,
         }
+    }
+
+    /// Phase 5 C11f: the customisation on its own, over the game (FE 67's Customize): the menus are shown with nothing
+    /// under it, so leaving it empties the stack and they close by themselves. False when the menus are already up or
+    /// the movie is missing.
+    pub fn open_cac_alone(&mut self, screen: skate_core::cac::Cac, cash: u32) -> bool {
+        let FeMenus::Ready(r) = self else { return false };
+        if r.shown || !r.stage.open_cac(screen, cash) {
+            return false;
+        }
+        r.stage.closable = true;
+        r.shown = true;
+        r.hidden = false;
+        r.closing = 0.0;
+        r.stats = Stats::default();
+        println!("FE_MENUS customisation on its own; heap {} KiB", heap() / 1024);
+        true
     }
 
     pub fn open_park_setup(&mut self, lots: Vec<skate_ui::fe::park_setup_host::ParkSetupLot>) -> bool {
@@ -651,6 +1012,21 @@ impl FeMenus {
                 options: vec!["ID_COMMON_NO".into(), "ID_COMMON_YES".into()],
                 cancelable: true,
                 callback: PARK_DELETE.into(),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Phase 5 C11f F4: the New Career warning (No first: B or No keeps the career), answered in [`Update::answers`]
+    /// under [`NEW_CAREER`] (1 = Yes).
+    pub fn ask_new_career(&mut self) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.push_popup(skate_core::fe_popup::PopupRequest {
+                title: "ID_COMMON_WARNING_TITLE".into(),
+                description: "#Start a new career? Your challenges, team, board sales, unlocked items, career photos, stats, name and skaters are all reset. Your parks and settings stay.".into(),
+                options: vec!["ID_COMMON_NO".into(), "ID_COMMON_YES".into()],
+                cancelable: true,
+                callback: NEW_CAREER.into(),
                 ..Default::default()
             });
         }
@@ -704,13 +1080,23 @@ impl FeMenus {
     /// title is passed on (their update posts it).
     pub fn hud(&mut self, signup: Option<String>, popup: Option<skate_core::fe_popup::PopupRequest>, seconds: f32, pad: &[f32; 24]) -> Option<i32> {
         let FeMenus::Ready(r) = self else { return None };
+        // The boot flow's keyboard (Phase 5 C11f): its answer is polled here, over the game, and takes the pad meanwhile.
+        #[cfg(target_os = "vita")]
+        if !r.shown && r.own_entry.is_some() {
+            if let Some(text) = r.keyboard.poll() {
+                if let Some(callback) = r.own_entry.take() {
+                    r.boot_text = Some((callback, text));
+                }
+            }
+        }
         // The save wheel runs the stage over the game too.
         let saving = r.stage.save_tag_active();
-        if (!r.stage.has_signup() && !saving) || r.stage.failed || !r.pending.is_empty() {
+        let screens = r.stage.challenge_screens_active();
+        if (!r.stage.has_signup() && !saving && !screens) || r.stage.failed || !r.pending.is_empty() {
             return None;
         }
         if r.stage.has_signup() {
-            r.stage.set_signup(signup);
+            r.stage.set_signup_state(r.signup_state, signup);
         }
         if r.shown || r.replay || r.dropper {
             r.hud = false;
@@ -720,11 +1106,12 @@ impl FeMenus {
             r.stage.push_popup(popup);
             r.hud = true;
         }
-        r.hud = r.hud && r.stage.popup_shown() || r.stage.signup_active() || saving;
+        r.hud = r.hud && r.stage.popup_shown() || r.stage.signup_active() || saving || screens;
         if !r.hud {
             return None;
         }
-        let frame = if r.stage.popup_shown() {
+        // The challenge screens take the pad's keys (A / B / X / Y on the end dialog, A on the poster and the rewards).
+        let frame = if r.stage.popup_shown() || screens {
             r.stage.update(std::slice::from_ref(pad), seconds)
         } else {
             r.stage.track_pads(std::slice::from_ref(pad), seconds);
@@ -733,6 +1120,7 @@ impl FeMenus {
         for line in &frame.log {
             println!("FE_MENUS {line}");
         }
+        r.hud_team.extend(frame.team_effects.iter().cloned());
         if r.stage.failed {
             let error = frame.log.last().cloned().unwrap_or_default();
             self.fail(error);
@@ -740,7 +1128,328 @@ impl FeMenus {
         }
         // A raised popup shows on the next update: keep running until it is shown and answered.
         r.hud |= r.stage.popup_shown();
+        if let Some((_, choice)) = frame.popup_choices.iter().filter(|(c, _)| c == crate::challenge_host::PICK_POPUP).last() {
+            r.challenge_pick = Some(*choice);
+        }
+        if let Some((_, choice)) = frame.popup_choices.iter().filter(|(c, _)| c == CAREER_ASK).last() {
+            r.career_answer = Some(*choice);
+        }
         frame.popup_choices.iter().filter(|(c, _)| c == crate::teleporters::CONFIRM).map(|(_, choice)| *choice).last()
+    }
+
+    /// The front end's language table, for the challenge HUD components to share (None until the front end is up).
+    pub fn language_table(&self) -> Option<std::sync::Arc<std::collections::BTreeMap<String, String>>> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.language_table()),
+            _ => None,
+        }
+    }
+
+    /// Phase 5 C6: loads the challenge screens' movies (end dialogs, sign-up poster, reward screens: 5.3 MB of heap, so
+    /// only for a challenge); their textures upload over the next frames. False when the front end is not up or lacks them.
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))] // the challenge hosts (C7 on)
+    pub fn load_challenge_screens(&mut self) -> bool {
+        let FeMenus::Ready(r) = self else { return false };
+        if r.challenge_job.is_some() {
+            r.poll_challenge_job();
+            return true;
+        }
+        if r.stage.failed || !r.pending.is_empty() || !r.stage.has_challenge_screens() {
+            return false;
+        }
+        let job = match r.stage.begin_challenge_screens() {
+            Ok(Some(job)) => job,
+            Ok(None) => return true,
+            Err(e) => {
+                println!("FE_MENUS challenge screens: {e}");
+                return false;
+            }
+        };
+        // The long part (reads, parsing, linking: 2.9 s on the Vita) runs on a worker; the main thread installs it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("challenge-screens".into()).stack_size(crate::LOADER_STACK).spawn(move || {
+            crate::alloc::tag_thread("screens");
+            vita_platform::vita::set_current_thread_priority(175);
+            let read_set = |p: &str| read(&format!("{SET}/{p}"));
+            let roots = skate_ui::fe::menu_stage::MenuStage::challenge_roots();
+            let _ = tx.send(job.run(&read_set, &roots));
+        });
+        match spawned {
+            Ok(_) => {
+                r.challenge_job = Some((rx, Instant::now()));
+                true
+            }
+            Err(e) => {
+                println!("FE_MENUS challenge screens: no worker thread: {e}");
+                false
+            }
+        }
+    }
+
+    /// Drops the challenge screens' movies and their textures once none is open or closing. True when they went (or were
+    /// not loaded); false while one still shows (ask again next frame).
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))] // the challenge hosts (C7 on)
+    pub fn unload_challenge_screens(&mut self, apt: &mut Apt) -> bool {
+        let FeMenus::Ready(r) = self else { return true };
+        if r.challenge_job.is_some() {
+            r.poll_challenge_job();
+            return false;
+        }
+        if !r.challenge_screens {
+            return true;
+        }
+        let before = heap();
+        if r.stage.challenge_screens_active() {
+            return false;
+        }
+        // Owner, 1 Dec: removing the 108 textures in one frame stalled the Challenge Map for 4.3 s on the device (the
+        // idle timer ran out while the map was open): a few per frame instead, the movies dropped with the last.
+        const PER_FRAME: usize = 6;
+        let keys: Vec<String> = r.challenge_images.drain(..r.challenge_images.len().min(PER_FRAME)).collect();
+        for key in keys {
+            apt.remove_texture(&key);
+        }
+        if !r.challenge_images.is_empty() {
+            return false;
+        }
+        r.stage.unload_challenge_screens();
+        r.challenge_pending.clear();
+        r.challenge_screens = false;
+        println!("FE_MENUS challenge screens unloaded; heap {} KiB (was {} KiB)", heap() / 1024, before / 1024);
+        true
+    }
+
+    /// Whether the game is in a challenge: their textures then upload gently.
+    pub fn set_gameplay_uploads(&mut self, running: bool) {
+        if let FeMenus::Ready(r) = self {
+            r.gentle_uploads = running;
+        }
+    }
+
+    /// The challenge screens' movies are loaded (their textures may still be going up).
+    pub fn challenge_screens_loaded(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if r.challenge_screens)
+    }
+
+    /// The challenge screens' movies are loading (on the worker) or their textures are not all on the GPU yet.
+    pub fn challenge_screens_loading(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if r.challenge_job.is_some() || (r.challenge_screens && !r.challenge_pending.is_empty()))
+    }
+
+    /// The challenge screens are loaded and their textures are on the GPU.
+    pub fn challenge_screens_ready(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if r.challenge_screens && r.challenge_pending.is_empty())
+    }
+
+    /// The callout's gestures and buttons from the Trick Guide data (empty until the front end is up).
+    pub fn callout_gestures(&self, key: &str, regular: bool) -> Vec<[String; 3]> {
+        match self {
+            FeMenus::Ready(r) => r.stage.callout_gestures(key, regular),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The pick popup's answer (an entry index, -1 for cancel as the stage reports it), once.
+    /// Phase 5 C11b: a graph's Yes / No question (retail `Popup.ShowYesNoPopup`): No (0) / Yes (1), answered through
+    /// [`Self::take_career_answer`]. False when the front end is not up.
+    pub fn ask_career(&mut self, title: &str, description: &str) -> bool {
+        let FeMenus::Ready(r) = self else { return false };
+        r.stage.push_popup(skate_core::fe_popup::PopupRequest {
+            title: title.into(),
+            description: description.into(),
+            options: vec!["ID_COMMON_NO".into(), "ID_COMMON_YES".into()],
+            cancelable: true,
+            callback: CAREER_ASK.into(),
+            ..Default::default()
+        });
+        r.hud = true;
+        true
+    }
+
+    pub fn take_career_answer(&mut self) -> Option<i32> {
+        match self {
+            FeMenus::Ready(r) => r.career_answer.take(),
+            _ => None,
+        }
+    }
+
+    /// A challenge's sign-up spot: its map and the on-foot arrival matrix (None: an in-place type, or no row).
+    pub fn sign_up_spot(&self, id: &str) -> Option<(String, [[f32; 4]; 4])> {
+        match self {
+            FeMenus::Ready(r) => r.stage.sign_up_spot(id).map(|(map, m)| (map.to_owned(), m)),
+            _ => None,
+        }
+    }
+
+    /// Phase 5 CM4: the challenge the Challenge Map's info component waits to show.
+    pub fn challenge_info_wanted(&self) -> Option<String> {
+        match self {
+            FeMenus::Ready(r) => r.stage.challenge_info_wanted().map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// Its view (the sign-up poster's): the component opens with it.
+    pub fn set_challenge_info(&mut self, view: skate_core::challenges::poster::PosterView) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_challenge_info(view);
+        }
+    }
+
+    /// An own the lot's activity list for the Challenge Map's info component.
+    pub fn set_lot_activities(&mut self, rows: Vec<skate_ui::fe::challenge_map_host::LotRow>) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_lot_activities(rows);
+        }
+    }
+
+    pub fn take_challenge_pick(&mut self) -> Option<i32> {
+        match self {
+            FeMenus::Ready(r) => r.challenge_pick.take(),
+            _ => None,
+        }
+    }
+
+    /// The sign-up prompt's overlay state for the next `hud` calls (2 teleporter, 1 challenge, 5 own the spot).
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))] // the challenge hosts (C7 on)
+    pub fn set_signup_state(&mut self, state: i32) {
+        if let FeMenus::Ready(r) = self {
+            r.signup_state = state;
+        }
+    }
+
+    /// The end dialog, the sign-up poster and the reward screens' state (None until the front end is up).
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))] // the challenge hosts (C7 on)
+    pub fn end_dialog(&mut self) -> Option<&mut skate_ui::fe::end_dialog_host::EndDialogScreen> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.end_dialog()),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))] // the challenge hosts (C7 on)
+    pub fn poster(&mut self) -> Option<&mut skate_ui::fe::poster_host::PosterScreen> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.poster()),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))] // the challenge hosts (C7 on)
+    pub fn rewards(&mut self) -> Option<&mut skate_ui::career_host::RewardScreens> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.rewards()),
+            _ => None,
+        }
+    }
+
+    /// FE 68, the preset list: the boot flow opens it, the game takes the preset picked.
+    pub fn import_skater(&mut self) -> Option<&mut skate_ui::fe::welcome_host::ImportSkaterScreen> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => Some(r.stage.import_skater()),
+            _ => None,
+        }
+    }
+
+    /// The skater photo an open screen waits for.
+    pub fn photo_wanted(&self) -> Option<Photo> {
+        match self {
+            FeMenus::Ready(r) if !r.stage.failed => r.stage.photo_wanted(),
+            _ => None,
+        }
+    }
+
+    pub fn photo_taken(&mut self, photo: Photo) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.photo_taken(photo);
+        }
+    }
+
+    pub fn photo_forget(&mut self, photo: Photo) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.photo_forget(photo);
+        }
+    }
+
+    /// Phase 5 CP2: the shot picker over the held photo NIS (false: no picker in the set).
+    pub fn open_photo_picker(&mut self, shots: u32, kind: Option<u8>) -> bool {
+        match self {
+            FeMenus::Ready(r) if r.stage.photo_picker_available() => {
+                r.stage.open_photo_picker(shots, kind);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn take_photo_outs(&mut self) -> Vec<skate_core::challenges::photo_select::Out> {
+        match self {
+            FeMenus::Ready(r) => r.stage.take_photo_outs(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The photo is drawn under `asset/magazinepromo_photo`: MagazinePromo opens on it.
+    pub fn show_magazine(&mut self) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.asset_drawn(skate_ui::fe::photo_host::MAGAZINE_PHOTO_ASSET, true);
+            r.stage.show_magazine();
+        }
+    }
+
+    pub fn close_photo_picker(&mut self) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.asset_drawn(skate_ui::fe::photo_host::MAGAZINE_PHOTO_ASSET, false);
+            r.stage.close_photo_picker();
+        }
+    }
+
+    /// The magazine page's text font (futuraheavy) with its atlas.
+    pub fn page_font(&self) -> Option<skate_core::challenges::photo_effects::BitmapFont> {
+        use skate_core::challenges::photo_effects::{BitmapFont, GlyphBox, Rgba};
+        let FeMenus::Ready(r) = self else { return None };
+        let font = r.stage.page_font()?;
+        let Some(skate_ui::fe::retail_menu_movies::MenuImage::Retail { path, width, height }) = r.stage.image(&font.texture) else { return None };
+        let data = skate_data::vfs::read(&std::path::Path::new(crate::packs::ROOT).join(format!("{SET}/{path}"))).ok()?;
+        let atlas = (data.len() == width as usize * height as usize * 4).then_some(Rgba { width, height, data })?;
+        let glyphs = font.glyphs.iter().map(|(c, g)| (*c, GlyphBox { x_offset: g.x_offset, y_offset: g.y_offset, width: g.width, height: g.height,
+            x_advance: g.x_advance, atlas: g.atlas_bounds })).collect();
+        Some(BitmapFont { atlas, glyphs, scale: font.scale, offset: font.offset, ascent: font.ascent })
+    }
+
+    /// The asset of the career team's logo row.
+    pub fn team_logo_asset(&self, key: &str) -> Option<String> {
+        match self {
+            FeMenus::Ready(r) => r.stage.team_logo_asset(key),
+            _ => None,
+        }
+    }
+
+    /// A menu set image by asset name, as RGBA (the magazine layers' textures, the team logo).
+    pub fn asset_rgba(&self, name: &str) -> Option<skate_core::challenges::photo_effects::Rgba> {
+        let FeMenus::Ready(r) = self else { return None };
+        let Some(skate_ui::fe::retail_menu_movies::MenuImage::Retail { path, width, height }) = r.stage.asset_image(name) else { return None };
+        let data = skate_data::vfs::read(&std::path::Path::new(crate::packs::ROOT).join(format!("{SET}/{path}"))).ok()?;
+        (data.len() == width as usize * height as usize * 4).then_some(skate_core::challenges::photo_effects::Rgba { width, height, data })
+    }
+
+    pub fn import_skater_alive(&self) -> bool {
+        matches!(self, FeMenus::Ready(r) if !r.stage.failed && r.stage.import_skater_alive())
+    }
+
+    /// The teammate presets (recipe id, name text id) the list shows.
+    pub fn set_presets(&mut self, presets: Vec<(u32, String)>) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_presets(presets);
+        }
+    }
+
+    /// The career's teammates, for the poster's TEAMMATE text.
+    #[cfg_attr(not(feature = "dev-start"), allow(dead_code))] // the challenge hosts (C7 on)
+    pub fn set_teammates(&mut self, names: Vec<String>) {
+        if let FeMenus::Ready(r) = self {
+            r.stage.set_teammates(names);
+        }
     }
 
     /// The system keyboard is up (the frame swap lets it draw).
@@ -807,7 +1516,7 @@ impl FeMenus {
             return Update::default();
         }
         let mut out = Update { open: true, ..Update::default() };
-        r.stage.set_cheats(if settings.zombie { &["zombie"] } else { &[] });
+        r.stage.set_cheats(&settings.cheats_on());
         r.stage.set_called(called);
         r.stage.set_free_play(settings.free_play());
         // The system keyboard takes the pad while it is up; its answer goes to the text entry.
@@ -839,8 +1548,10 @@ impl FeMenus {
                 None => println!("FE_MENUS item {item} {sub:?}: nothing on the Vita"),
             }
         }
+        out.sign_ups.extend(frame.sign_ups.iter().map(|id| (id.clone(), r.stage.sign_up_spot(id).map(|(map, m)| (map.to_owned(), m)))));
+        out.challenge_teleports.extend(frame.challenge_teleports.iter().map(|id| (id.clone(), r.stage.sign_up_spot(id).map(|(map, m)| (map.to_owned(), m)))));
         out.teleports.extend(frame.teleports.iter().filter_map(|key| r.stage.teleport(key).map(|(map, matrix)| (key.clone(), map.clone(), *matrix))));
-        out.answers.extend(frame.popup_choices.iter().filter(|(c, _)| c.starts_with("park.")).cloned());
+        out.answers.extend(frame.popup_choices.iter().filter(|(c, _)| c.starts_with("park.") || c == NEW_CAREER).cloned());
         out.browser.extend(r.stage.take_browser_events());
         out.park_setup.extend(r.stage.take_park_setup_choices());
         if let Some((title, request)) = &frame.text_entry {
@@ -854,22 +1565,30 @@ impl FeMenus {
             }
         }
         out.unlocks.extend(frame.unlocks.iter().cloned());
+        out.challenges.extend(frame.challenges.iter().cloned());
         out.cac = r.stage.take_cac();
         out.team.extend(frame.team_effects.iter().cloned());
         for (id, on) in &frame.cheats {
+            use skate_core::cheats;
             println!("FE_MENUS cheat {id} {}", if *on { "on" } else { "off" });
-            if id == "zombie" {
-                settings.zombie = *on;
-                out.settings_changed = true;
+            match id.as_str() {
+                cheats::ZOMBIE => {
+                    settings.zombie = *on;
+                    out.settings_changed = true;
+                }
+                cheats::MINISKATERS => settings.body_cheats.mini = *on,
+                cheats::MCFLY => settings.body_cheats.hover = *on,
+                cheats::STREETSWEEPER => out.objects_reset = true,
+                _ => {}
             }
         }
-        // Call Skater: calls and dismisses go to the sim's living world; Free Play's You (the only skater listed: no
-        // player character swap on the Vita) changes nothing.
+        // Call Skater: calls and dismisses go to the sim's living world; Free Play's pick goes to the game.
         for action in &frame.spawn_skater {
             use skate_core::spawn_skater::{Action, Skater};
             match action {
                 Action::Call(Skater::Character(key)) => out.skater_calls.push((key.clone(), true)),
                 Action::Dismiss(Skater::Character(key)) => out.skater_calls.push((key.clone(), false)),
+                Action::SetPlayer(skater) => out.set_player = Some(skater.clone()),
                 _ => {}
             }
         }
@@ -936,6 +1655,14 @@ impl FeMenus {
             }
             keep
         });
+        // The reward pictures go as soon as no card draws them (the others stay until the menus close).
+        r.named.retain(|k| {
+            let keep = !k.contains("images/unlocks/") || draws.iter().any(|d| &d.texture == k);
+            if !keep {
+                apt.remove_texture(k);
+            }
+            keep
+        });
         // Named images (image/...: the Challenge Map's world maps, its marker icons) upload when first drawn.
         for d in draws.iter().filter(|d| d.texture.starts_with(skate_ui::fe::retail_menu_movies::NAMED_IMAGE_PREFIX)) {
             if apt.has_texture(&d.texture) || r.named.contains(&d.texture) || d.texture.starts_with(THUMB_PREFIX) {
@@ -988,21 +1715,23 @@ const THUMBS_PER_FRAME: usize = 3;
 
 /// A retail prompt's button as the replay screens name their glyphs: the face buttons as they are, the others with
 /// `_hud` (a stick or the D-pad without a direction suffix: the stick, the D-pad's arrows).
-fn glyph_name(retail: &str) -> String {
+pub(crate) fn glyph_name(retail: &str) -> String {
     // The face buttons, Back and Start draw the same with or without `_hud` (the dropper's `Back_hud`, the language
     // strings' inline `<B:A_hud>`).
     let plain = retail.strip_suffix("_hud").unwrap_or(retail);
     if matches!(plain, "A" | "B" | "X" | "Y" | "Back" | "Start") {
         return plain.to_owned();
     }
-    // Already the HUD-style name (the replay screen's prompts: `L3_Click_hud`, `DPad_UpDown_hud`).
-    if retail.ends_with("_hud") || matches!(retail, "A" | "B" | "X" | "Y") {
-        return retail.to_owned();
-    }
+    // A stick in any direction is the Vita's stick icon (the tutorials' `Stick_Left_Down_hud` powerslide and
+    // `Stick_Left_L_R` turn were not drawn, device 28 Nov): before the `_hud` pass-through below.
     for (prefix, plain) in [("Stick_Left", "Stick_Left"), ("Stick_Right", "Stick_Right")] {
         if retail.starts_with(prefix) {
             return format!("{plain}_hud");
         }
+    }
+    // Already the HUD-style name (the replay screen's prompts: `L3_Click_hud`, `DPad_UpDown_hud`).
+    if retail.ends_with("_hud") || matches!(retail, "A" | "B" | "X" | "Y") {
+        return retail.to_owned();
     }
     match retail {
         "DPad" => "DPad_Arrows_hud".to_owned(),

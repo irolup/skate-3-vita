@@ -1,0 +1,17 @@
+// skate vita depth of field: the far scene's small image, spread over a nine tap disc.
+uniform sampler2D tex;
+uniform float2 radius; // of the disc, in uv
+uniform float alpha;
+
+float4 main(float2 vUv : TEXCOORD0) : COLOR {
+	float3 c = tex2D(tex, vUv).rgb * 2.0f;
+	c += tex2D(tex, vUv + radius * float2(1.0f, 0.0f)).rgb;
+	c += tex2D(tex, vUv + radius * float2(-1.0f, 0.0f)).rgb;
+	c += tex2D(tex, vUv + radius * float2(0.0f, 1.0f)).rgb;
+	c += tex2D(tex, vUv + radius * float2(0.0f, -1.0f)).rgb;
+	c += tex2D(tex, vUv + radius * float2(0.5f, 0.5f)).rgb;
+	c += tex2D(tex, vUv + radius * float2(-0.5f, 0.5f)).rgb;
+	c += tex2D(tex, vUv + radius * float2(0.5f, -0.5f)).rgb;
+	c += tex2D(tex, vUv + radius * float2(-0.5f, -0.5f)).rgb;
+	return float4(c * 0.1f, alpha);
+}

@@ -83,12 +83,14 @@ impl PosedRails {
         std::array::from_fn(|i| self.origin[i] + self.basis[0][i] * q[0] + self.basis[1][i] * q[1] + self.basis[2][i] * q[2])
     }
 
-    /// 82C4C4E0 for one prop: skipped past `prop_radius` from the box centre; each segment's bounds placed by the
+    /// 82C4C4E0 for one prop: skipped past `prop_radius` from the box center; each segment's bounds placed by the
     /// pose (8258C1E0) and tested against the box; chord endpoints through the same pose. Returns false once the
     /// shared cap is reached.
     pub(crate) fn append(&self, min: [f32; 3], max: [f32; 3], rules: &super::RailRules, out: &mut Vec<super::RailHit>) -> bool {
         let d: [f32; 3] = std::array::from_fn(|i| self.origin[i] - (min[i] + max[i]) * 0.5);
-        if !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < rules.prop_radius * rules.prop_radius) {
+        // A placed park piece has no such radius: retail's piece manager (82868860) tests the piece's bounds, then each
+        // segment's.
+        if self.tag != PIECE_OWNER_TAG && !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < rules.prop_radius * rules.prop_radius) {
             return true;
         }
         for (index, rail) in self.rails.iter().enumerate() {

@@ -4,7 +4,7 @@ These are the reference repositories this project copies from or follows. Pinned
 
 | Reference | URL | Commit |
 |---|---|---|
-| skate-3-rust-engine | https://github.com/SK8-ENGINE/skate-3-rust-engine | `3d14a7bb`, a commit of pull request #52 (copied at `cb79689`, resynced 2026-10-08 to `b3c9679`, 2026-10-13 to `2e16697`, 2026-10-17 to `618e824`, 2026-10-19 to `fad5aae`, 2026-10-21 to `b110bab`, 2026-10-23 to `74c124a`, 2026-10-24 to `36018e19`, then `0947dea5`, 2026-10-26 to `8df32c51` and 2026-11-10 to `3d14a7bb`: see **Resync to b3c9679**, **Resync to 2e16697**, **L1 resync to PR #52 head `618e824`**, **L1 resync to PR #52 head `fad5aae`**, **Resync to PR #52 head `b110bab`**, **Resync to PR #52 head `74c124a`** and **Resync to PR #52 head `36018e19`** (steps 6 and 7: `0947dea5`) and **Resync to PR #52 head `8df32c51`**) |
+| skate-3-rust-engine | https://github.com/SK8-ENGINE/skate-3-rust-engine | `3a099ce93cb6dd3191660ef1f02b87fa34b7724d`, a commit of pull request #68, which holds pull request #52 (copied at `cb79689`, resynced 2026-10-08 to `b3c9679`, 2026-10-13 to `2e16697`, 2026-10-17 to `618e824`, 2026-10-19 to `fad5aae`, 2026-10-21 to `b110bab`, 2026-10-23 to `74c124a`, 2026-10-24 to `36018e19`, then `0947dea5`, 2026-10-26 to `8df32c51`, 2026-11-10 to `3d14a7bb`; then on pull request #68: 2026-11-13 to `06f27a5c`, 2026-11-22 to `91e1d53e`, 2026-11-23 to `f850698f`, 2026-12-07 to `a9acadf6`, 2026-12-14 to `ae08cee9` and 2026-12-23 to `3a099ce9`: see **Resync to b3c9679**, **Resync to 2e16697**, **L1 resync to PR #52 head `618e824`**, **L1 resync to PR #52 head `fad5aae`**, **Resync to PR #52 head `b110bab`**, **Resync to PR #52 head `74c124a`** and **Resync to PR #52 head `36018e19`** (steps 6 and 7: `0947dea5`) and **Resync to PR #52 head `8df32c51`**). Phase 5 (from 13 Nov 2026) pins PR #68 head `06f27a5c`; the code reaches it in chunk C1: see **Phase 5 pin: PR #68 `06f27a5c`** |
 | cargo-vita | https://github.com/vita-rust/cargo-vita | `c6bbf22` |
 | vitasdk-sys | https://github.com/vita-rust/vitasdk-sys | `cee132f` |
 | examples | https://github.com/vita-rust/examples | `5ef9e08` |
@@ -39,7 +39,7 @@ Ported (re-implemented from reference logic, M5):
 | `skate-game/src/retail_world.wgsl` + `retail_tone.wgsl` (lightmapped retail look: `lm² · albedo² · kd · exposure`, then the retail tone curve), `skate_world.rs` `render_groups` (triangles by their first vertex's 1-based material) and the horizon clear colour (environment[3..6]) | `shaders/park*.cg`, `tools/vita-bake/src/map.rs` | One fixed exposure instead of auto-exposure; no normal maps, detail, decals, specular or environment maps; water families dropped (PLAN §7) |
 | `skate-game` skin binding (`animation.rs` `bind`: joints matched to the stock rig by name, non-joint ancestors must be identity) | `tools/vita-bake/src/main.rs`, `crates/skate-vita/src/skin.rs` | Checked at bake time (identity ancestors, joint parents) and at load (names) |
 
-Followed but not copied: `crates/skate-vita/build.rs` takes its link-library list from the vitaGL samples' Makefile (`vitaGL/samples/*/Makefile`, `fdf4184`), as PLAN.md §6.2 says. `crates/skate-vita/src/vgl.rs` declares a few prototypes from the installed `vitaGL.h`.
+Followed but not copied: `crates/skate-vita/build.rs` takes its link-library list from the vitaGL samples' Makefile (`vitaGL/samples/*/Makefile`, `fdf4184`), as PLAN.md §6.2 says. `crates/skate-vita/src/vgl.rs` declares a few prototypes from the installed `vitaGL.h`. The unsafe self (`vita_make_fself_flags = []` in `crates/skate-vita/Cargo.toml`) and the look for `libshacccg.suprx` in `ux0:data` come from Tezla55's fork, https://github.com/tezla55/skate-3-vita (`b3442b6`, GPL-3.0); the look is written differently (after vitaGL's init, `find_shader_compiler`).
 
 ## skate-sim edits
 
@@ -1447,3 +1447,139 @@ Upstream PR #52 moved 81 commits past `8df32c51` (it includes `c9c121c5`). Metho
 Not taken: one file per sound bank (`8c3bc66a`, setup side), replay editor changes (our editor has no colour lanes or Free keys), video screens, ped tint cache, FPS overlay, Bevy transform / pbr changes, mods, docs, `tools/dev-bench`.
 Checks: reference built from `3d14a7bb`, its 20 Course dumps bit-identical to `oracle/ref`; port 20/20, no-fma 20/20. skate-core 1336 passed, skate-sim 394 passed (`embedded_static_rwcm_hits_distinct_actor_query_ids` as before). DownTown `PERF_HASH 1e8ab886f55b2733` with the NPC puppet trees (`8d99be42c8057b58` before them; was `bd5e031e28835b47`); the NPC trees cost about 0.006 ms a tick more (`z_npc_pose` 0.025 to 0.029 ms); on the same machine and data `main` measures 1.58 ms a tick (living world 0.23 ms) and this resync 1.02 ms (0.10 ms), so no slower. Streamed windows: DownTown `200,60` 20/20 identical to the whole world with the rail edges; the district-pack run is 0/20 on `main` too (stale check against the current pack, not from this resync). skate-ui 70, skate-vita 65, game-audio 5, vita-pack 12 passed.
 Data: the prop sound banks (`DMO_Starts`, `Dynamics_Objects_Roll`, `Dynamics_Objects_Slide_A / B`) and the collision records' `alt` entries come from the audio export of upstream's setup at this pin; the audio export on this machine is older, so the prop sounds stay silent until it is rerun and the sound pack rebaked. Their memory and the 16-voice cap are to be checked on the Vita.
+
+## Phase 5 pin: PR #68 `06f27a5c` (C0, 13 Nov 2026)
+
+Phase 5 (the career, `docs/phase5-plan.md`) follows upstream pull request #68 ("Retail startup, career mode and challenges", draft, branch `world/challenges`) at its head `06f27a5c`, which contains PR #52 head `587dcadb` (2 commits after `3d14a7bb`). Refetched 13 Nov 2026 before C0: both heads unchanged. `scripts/setup-references.sh` fetches it from `pull/68/head`; `tools/sim-oracle/reference.sh` expects it. Until chunk C1 lands, the copied code is still at `3d14a7bb` (the table at the top). Nothing from the pin is copied in C0; C0 only prepares data and the reference build (`docs/phase5-results/C0.md`).
+
+## Phase 5 C1: base resync to PR #68 `06f27a5c` (13 Nov 2026)
+
+The shared code moves from `3d14a7bb` to the pin, without career behaviour (`docs/phase5-results/C1.md`). Method as in
+the earlier resyncs: `git merge-file` of ours against upstream's old and new versions (`.mul_add(` read as `.madd(`);
+files whose code was already equal kept ours where only comments conflicted.
+
+| Files | Upstream work | Kind |
+|---|---|---|
+| skate-core `living_world/{population, skaters, replay, npc_tricks, ai_push, ai_record, census, mod, tests}.rs`, `peds/{brain, choice, mod, tests}.rs` + tests | scripted spawns (`spawn_scripted`, `scripted_count`), ambient skaters wait while scripted ones ride, save-slot stand-ins (`filled_slots`, `eligible`), `FilteredLines` / `choose_line_from` and the `choose_branch` change, `LandingSkill`, ped spectating (`SkaterFeed`), recognizers, the look-at stack (`Vec<LookTarget>`) | merged clean |
+| skate-core `peds/head_look.rs` (new) | the ped head look-at (`82E27F90`, b1019) | copied; `spill` walks the bone order by index instead of collecting a `Vec` per call (same results) |
+| skate-core `career_stats.rs`, `menu_values.rs`, `offline_profile.rs`, `trick_guide.rs` | `distance_text`, new-profile Units = Imperial, Skate Profile row types, tutorial slots | merged clean |
+| skate-data `living_world.rs`, `ped_anim.rs`, `scoring.rs`, `challenge_map.rs`, `trick_guide.rs` | profiles' landing skills and save slots, head-look records, the AI landing difficulty, `record_key` | merged; ours keeps `to_json` / `from_json`, now with the `tutorial` slots |
+| skate-sim `scoring_runtime.rs` | `BankedSequence`, `take_banked` (cap 16), `take_announced` / `take_done` (cap 64), `manual()`, `half_turns`, `spectator_feed` | merged |
+| skate-sim `physics.rs`, `physics/{skater, frame, animation_input, player_input/services}.rs`, `grind_world/provider.rs`, `camera/runtime.rs`, `difficulty.rs` | `set_pinned`, `rail_guids`, `physical_state_id`, `fit_next_arrival`, `presentation_rate_requests`, difficulty default Normal | merged; the autopilot's context swap and `SKATE_PLAYER_ON_FOOT` left out |
+| skate-sim `camera/runtime.rs` | new-profile camera Low (`7e281b9c`; checked: reset `824FFAB0` writes 0 at settings +0xBC, `8260D968` reads 0 as `ID_GAMESETTINGS_CAMERA_LOW`) | the session starts on Low like the reference; the game takes retail's Game Settings > Camera Angle row (settings v16: new files Low, older files High); the desktop living-world tests set High |
+| skate-sim `living_world/peds.rs`, `living_world.rs` | recognizer list, spectator feed, gesture busy, head look stepped by the brain and added in `ped_globals` | hand-ported; the head look adds no heap use per tick (fixed 6-bone arrays) |
+| skate-vita `app.rs`, skate-ui `menu_stage.rs` | PR #52 `587dcadb`: Back refused while the FE fader shows (`825EB998` checked: alpha above 0 refuses) | ported to our Select tap |
+| vita-bake `living.rs` | ped tables gain `livingworld_entity_animation_postadjust` and `livingworld_entity_headtracking`; `skater_profiles.json` loses `ai_characters` (challenge racers, 164 KiB, unread in free skate) | ours |
+| About 110 files of skate-core, skate-audio, skate-data, skate-sim | comment-only (US spelling) | taken where they merged clean |
+
+Not taken: `living_world/autopilot_brain.rs` and every autopilot hook (unattended races use `dev-start` with an idle
+player, plan C4), music (`skate-audio` `music/`, `game_audio` music zones: C12), the career and challenge modules (C2),
+`npc_outfits.rs` and `SaveSlotLooks` (C11), the race clock and line filter of `npc_skaters.rs` (C9), `npc_sim`
+velocity in `npc_avoid.rs` (no `npc_sim` on the Vita), mod hooks (`vehicles.rs` bases, horn patches), the pin's
+input tester (`SKATE_TEST_PRESS`) and Bevy host code; PR #52 `fd6a6960` (session timer overlay).
+
+Checks: the reference rebuilt at `06f27a5c` (`oracle/ref`; the `3d14a7bb` dumps kept as `oracle/ref-3d14a7bb`, its no-fma baseline as `oracle/nofma-base-3d14a7bb`); port 20/20 against it, no-fma 20/20 against the new baseline. Proof that only the camera default moved the corpus: with the camera set to High, the no-fma run is 20/20 identical to the `3d14a7bb` baseline. Workspace tests 2458 passed, 7 failed, the same 7 as `main` (`embedded_static_rwcm…` and six fused-arithmetic tests that fail when the workspace build turns on no-fma). DownTown `PERF_HASH ad7ce33722464f9c` (was `1e8ab886f55b2733`), the same player states as `main`; 1.021 to 1.023 ms a tick against `main`'s 1.021 to 1.026 (same machine, alternated), peds about 0.0004 ms more (head look). Streamed windows: DownTown `200,60` 20/20. Vita build ok.
+
+## Phase 5 C2: the PR's challenge and career core (20 Nov 2026)
+
+Copied from PR #68 `06f27a5c` (`docs/phase5-results/C2.md`), not yet called by the game:
+
+| Source | Destination | Edits |
+|---|---|---|
+| `crates/skate-core/src/challenges/` (22 files), `career/` (9 files), `presentation.rs`, `presentation_fade.rs`, `music_player.rs` | same paths in `crates/skate-core/src/` | Performance edits marked `skate_vita (performance, Phase 5 C2)`: `predicate.rs` locals and call arguments in stack buffers; `api.rs` a `Func` enum with `Func::of`, `ObjectiveApi::call_func` and the `Resolved` API (the PR's `call` resolves the name then calls `call_func`); `objectives.rs` `Group::handle_into`, a kept completed buffer, one index walk for armed objectives, `make_active` borrows `inside`, `Records::clear` instead of `Records::default()`. Results proven identical on every exported group (`crates/skate-data/tests/objective_bench.rs`, hash `3afe6b3b2b5def97`) |
+| `crates/skate-data/src/progression.rs`, `objective_program.rs`, `career_save.rs`, `career_summary.rs`, `teammate_presets.rs` | same paths in `crates/skate-data/src/` | 7 lines: `.to_string()` where our interned `Collections` fields replace the PR's `String`s |
+
+Not taken: `cac_save.rs`, `modding/`. Our `crates/skate-vita/src/career.rs` (career stats file) renamed `career_stats_file.rs`.
+
+## Phase 5 C3: `career.pak` (20 Nov 2026)
+
+Ours (`docs/phase5-results/C3.md`): `crates/skate-data/src/career_pack.rs` (progression, index and tables codecs, the DLC graph names repair), `crates/skate-data/src/career_rows.rs` (one challenge's row per family, the fields PR #68's hosts read at `06f27a5c`, programs compiled at bake time), `tools/vita-bake/src/career.rs` (`vita-bake career`), `tools/career_dlc_names.py` (imports upstream setup's `asset_pipeline` read-only from the reference checkout, as `tools/prepare_ui_screen.py` does). New dependency: `postcard` 1.1.3 (MIT OR Apache-2.0; `default-features = false`, `alloc`). The tables reuse the PR's readers (`career_summary`, `teammate_presets`, `objective_program::trick_groups`, `challenge_map::map_icons`).
+Upstream bug worked around: setup's `progression.py` `graphs()` reads a state's / handler's `Name` field, which the DLC banks key by its hash (`Hash_942AB8AEE4B414ED` = `hash64("Name")`), so every DLC graph state kept its record key as name.
+
+## Phase 5 C4: the challenge slot, scripted racers, the harness (21 Nov 2026)
+
+Ours (`docs/phase5-results/C4.md`): `crates/skate-sim/src/challenges/mod.rs` (the slot, a player-only trigger tracker equal to `skate_core::triggers::Tracker`, the per-tick facts), `crates/skate-sim/src/trigger_volumes.rs` (upstream `skate-game/src/trigger_volumes.rs` `player_points` at `06f27a5c`, copied), `Session` hooks (pin, sim rate, `teleport_ex`, scripted skaters), `LivingWorldState` scripted spawns (upstream `PopulationState::pending`, `spawn_scripted`, `challenge_lines` / `merge_npc_lines` ported without Bevy; `scripted_skaters` from the live count as upstream), `scoring_runtime` `drain_challenge_lists`, `tools/sim-oracle/src/challenge.rs`, `crates/skate-vita/src/dev_start.rs` (replaces upstream's `SKATE_RACE` / `SKATE_CONTEST` / `SKATE_FTL` start variables). Upstream's `tests/trigger_points.rs` runs again under `physics`.
+
+## Phase 5 C5: the career foundation (21 Nov 2026)
+
+Ours (`docs/phase5-results/C5.md`): `crates/skate-ui/src/career_host.rs` ports upstream `skate-game/src/career.rs` (PR #68 `06f27a5c`: settle, presentation answered at once, run_presentation without a presenter, present, drop_unknown, adopt / capture, skip_start, grant_reward) without Bevy, onto our unlock store and team brand; the starting-action order (vault key hash, 827CEA60 / 828DA0D8), the saved runner and the packed progression (`skate-data/src/career_pack.rs` `Packed<T>`) are ours. `skate-core/src/career` gains a `GraphSource` trait (upstream's map implements it). `skate-ui/src/fe/offline_profile_host.rs` takes upstream's GetMilestoneDotData / GetSummaryGroupData / overall arms. `tools/sim-oracle/tests/career_parity.rs` reimplements upstream's driving loop as the reference. Challenge Map run-time locks, settings v17, `progression.json` v2 and the Vita wiring are ours.
+
+## Phase 5 C6: the challenge HUD and the stage screens (21 Nov 2026)
+
+Ours (`docs/phase5-results/C6.md`): `crates/skate-ui/src/hud_challenge.rs`, `hud_central.rs`, `hud_imports.rs` are upstream `skate-game/src/hud_challenge.rs`, `hud_central.rs`, `hud_imports.rs` (PR #68 `06f27a5c`) without Bevy (the tutorial callout's `take_callout` waits for C8); the change-detecting `Read` that replaces the per-frame formatted `String`, `Runtime::load_shared` and `Family` are ours. `crates/skate-ui/src/fe/end_dialog_host.rs`, `poster_host.rs`, `reward_summary_host.rs` are upstream's, and the apt_* / fe_language changes are the PR's diffs merged three ways onto our files. `MenuStage`'s challenge screens follow upstream `retail_menu_stage.rs` (open / close, show after load or intro, A / B / X / Y); loading them on demand (`RetailMenuMovies::extend_lean`), `SharedText::extend_fonts` / `with_language`, the recycled VM function slots, the non-finite clip skip, `crates/skate-vita/src/challenge_hud.rs` and the bake's removal of the components' language table are ours. `huddistance.json` and the three end dialog movies were exported with upstream's own `prepare_hud.py` / `prepare_menu_movies.py` (the latter with a lowercase alias for the Linux case bug).
+
+## Phase 5 C7: own the spot, sign-up, discovery, records (21 Nov 2026)
+
+Ours (`docs/phase5-results/C7.md`): `crates/skate-sim/src/challenges/ots.rs`, `objectives.rs` follow upstream `skate-game/src/challenges.rs` and `challenge_objectives.rs` (PR #68 `06f27a5c`) without Bevy (`Listing`, `catalog`, `in_sign_up`, `OtsRun`, `DataObjectives` are the PR's logic as plain structs; `Objectives` is its native check). `director.rs` (discovery, the sign-up spheres, the run's lifecycle, records, events) replaces the PR's systems and is ours, as are `crates/skate-vita/src/challenge_flow.rs` and `challenge_host.rs` (`update_hud`, the pick popup's text and the prompt constants come from the PR), `Session::set_director`, `tools/sim-oracle/src/ots.rs`, `CareerMessage::{HighScore, IntroSeen}` and the per-challenge discovery status in the save. The highlight reel of PR head `71c636ab` is not taken.
+
+## Phase 5 C8: tutorials and the presentation manager's handlers (21 Nov 2026)
+
+Ours (`docs/phase5-results/C8.md`): `crates/skate-sim/src/challenges/presenter.rs` is upstream `skate-game/src/presentation_run.rs` (PR #68 `06f27a5c`) without Bevy and the mod overrides, with speech from an index that carries the seconds (upstream reads WAV headers); `tutorial.rs` is upstream `tutorial_run.rs` stepped once per sim tick over the director's facts; `director.rs` carries both. `Conditions::observe` (live statuses between passes), `DataObjectives::activate_start` (ActivationMode 1, from a Ghidra read of `82C61158`) and the tutorial chain rule are ours; `MenuStage::callout_gestures` wraps the PR's `TrickGuide::callout_gestures`. `career.pak` gains `private/career/trick_groups.bin` (the PR's `trick_groups`). No speech pack yet.
+
+## Phase 5 C9: races (22 Nov 2026)
+
+Ours (`docs/phase5-results/C9.md`): `crates/skate-sim/src/challenges/race.rs` and the race parts of `director.rs` follow upstream `skate-game/src/race_host.rs` and `race_ai_host.rs` (PR #68 `06f27a5c`) without Bevy; the run itself is upstream's core `race_run.rs`. Racers are line puppets in the living world (`NpcRaceClock`, line filter, `place_racers`, `spawn_scripted`: the PR's first tier). Not in upstream or retail (ours): the racer jump at a line's end (`RACER_JUMP_MAX` 150 m), the gate ribbons' centring on the box, the leaderboard's 1 Hz publish and the HUD caching, the challenge screens' worker thread, the thread priorities and the render thread's core (Vita scheduling, measured on the device). Retail facts used: the player is pinned from the race's start to GO (upstream's rule, `AI.PinAI`).
+
+## Phase 5 pin moved: PR #68 `91e1d53e` (C9r, 22 Nov 2026)
+
+Owner decision 22 Nov: the pin moves from `06f27a5c` to the PR head `91e1d53e` (69 commits) before C10 (`docs/phase5-results/C9r.md`). Step 1 takes upstream's `skate-core` and `skate-data` diff between the two pins as is (Hall of Meat `hall_of_meat.rs`, `challenges/hom_run.rs`, `challenges/highlights.rs`, the film run, `pause_man.rs`, the career boot flow / welcome / first team member / import skater, the living world's population and mod traffic roads, `scene_table.rs`, `subtitles.rs`, the scene clip layers, `ice_camera.rs`, the scoring and menu value comments), with ours kept where they meet: the objective API's new calls (ResetAllObjectives, Wipeout.IsWipeoutOver, the ObjectiveHOM getters) go through our `Func` dispatch (Phase 5 C2). Not taken: `menu_tables.rs`'s CAS option rows and `movie_rows.rs` (the customisation screen and the movie player; our menu tables are the Vita's binary form and our attribute collections intern their data), `skate-data`'s examples and its menu table test. The challenge data comes from upstream's setup at `91e1d53e` (`../game_data/prepared-pr68-91e1`, with DLC).
+Steps 2 and 3 (same chunk): `crates/skate-sim/src/challenges/presenter.rs` takes upstream `presentation_run.rs`'s sim controller, player host, trick display, SFX and teleport handlers as written; their game side (upstream `apply_sim_control`, the tutorial's teleport in `challenges.rs`) is ours in `director.rs`, `tutorial.rs` and `physics/live.rs` (the world pause skips the tick but the challenge slot; ours). `skate-ui` `hud_challenge.rs` takes the objective title argument and the activity line, `fe_language.rs` `retail_typed`; the timer cadence is upstream's rule applied in our flow. NIS and Replay are not ported.
+
+## Phase 5 pin moved again: PR #68 `f850698f` (C10, 23 Nov 2026)
+
+Owner decision 23 Nov: the pin moves from `91e1d53e` to the PR head `f850698f` (2 commits: photo shoots, Challenge Map sign-up, objective calls, DLC career graphs) before C10's ports from `ftl_host.rs` and `contest_host.rs`. Taken as in the first move (`skate-core` and `skate-data` as upstream; ours kept where they meet): the objective API's 14 new calls (spin, fakie, bumpers, sticks, raw right stick X, speed, manual distance, line scores, AwardSequencePointsImmediately, print) through our `Func` dispatch, the records they read (`air_spin_degrees`, `sequence_points`), `one_up_run.rs` and the film run changes (core only, no host), the Challenge Map's folder rules (`skate-data/challenge_map.rs`, not used by our menus yet), the career's `lost_start_graphs` repair. The live skater facts they read are gathered in `challenges/mod.rs` (ours, upstream's `live_facts`) and fed in `tutorial.rs`. The challenge data comes from upstream's setup at `f850698f` (`../game_data/prepared-pr68-f850`, with DLC): tutorials 02 and 07 are no longer refused for unported calls.
+
+## Phase 5 C10: contests and follow the leader (23 Nov 2026)
+
+Ours (`docs/phase5-results/C10.md`): `crates/skate-sim/src/challenges/contest.rs` follows upstream `skate-game/src/contest_host.rs` and `contest_ai_host.rs` (PR #68 `f850698f`) without Bevy: the gates, the trick-type gates and the leaderboard / dialog layouts as upstream (`setup_round`, `results_screen`, `end_options` of `contest_shared`, research b877 / b1009); the riders are line puppets placed through the races' world actions (`RaceActions`). The AI scores are upstream's stand-in (`AiScoreStandIn`, 0.7 to 1.3 times the player's round score), NOT RETAIL (D3: `npc_sim` is not ported). `ftl.rs` follows `ftl_host.rs`'s follow the leader path over the core film run (the photo, film and Hall of Meat paths, the highlight reel and the autopilot's test aids are not taken); the follower band, the distance meter and the follow trail's state are upstream's rules (research b969, b1006). Ours: the leaders wait up to a second for the session to place them (CheckAi), the leader's facing from its last two positions (the world gives positions only), the HUD sets and the events of the Vita's flow.
+
+
+## Phase 5 C11a: the Challenge Map's challenge tabs and Sign Up (25 Nov 2026)
+
+`docs/phase5-results/C11.md`. `skate-data/src/challenge_map.rs` `challenge_tree` is upstream `skate-game/src/retail_menus.rs` `ChallengeLeaves::nodes` (PR #68 `f850698f`) as a plain function; `map_items` comes from upstream's setup export. The Sign Up's rule (teleport to the sign-up spot on foot, another world first, the anywhere types in place) is upstream `challenge_map.rs` `plan_sign_up` / `start_sign_ups` / `finish_travel`; `MenuStage::set_challenges`, the bake's `CAREER_CHALLENGES` and the Vita's wiring are ours. Ours, not upstream: only challenges the Vita can run and the career has open take Sign Up, and none while one runs.
+
+## Phase 5 C11: tutorial volumes, teleporter slots, quit and restart (25 Nov 2026)
+
+Ours (`docs/phase5-results/C11.md`): `tools/tutorial_volumes.py` and `tools/teleporter_slots.py` call upstream setup's readers (`map_volumes.arena_volumes` / `stream_arenas`, `teleports.locator_slots`) on data upstream's export leaves out; the tutorial rows' `volumes`, the gate ribbons, `Director::restart` and the pause items are ours (the item names and texts are retail's menu tables).
+
+## Phase 5 pin moved: PR #68 `a9acadf6` (7 Dec 2026)
+
+Owner request 7 Dec: the pin moves from `f850698f` to the PR head `a9acadf6` (18 commits). Taken as in the earlier moves (`skate-core` and `skate-data` as upstream; ours kept where they meet): `camera_track.rs` and `ice_camera.rs` whole (retail's segment layout `bounds` / `records`, research b404, replaces our CN2 `spans`; our `audio_research` test kept), `challenges/photo_effects.rs`, `tests/ice_camera.rs`, the team tier's `challenge` field (`career_pack.rs` tables kind `CTB2`, ours), the scene origin, `triangle_capacity`, the Challenge Map, skate map and peds changes. The objective API's calls in this range were already taken in CF. Not taken: `skate-data/examples`, the `skate-game` host code (photo picker, magazine, team brand, map tutorial, DOF and fisheye, NPC skater physics). The data comes from upstream's setup at `a9acadf6` (`../game_data/prepared-pr68-a9ac`, with DLC). Details: `docs/phase5-results/PIN-a9ac.md`.
+
+## Phase 5 pin moved: PR #68 `ae08cee9` (14 Dec 2026)
+
+Owner request 14 Dec. `skate-core`, `skate-data` and `skate-audio` as upstream, ours kept where they meet; from the `skate-game` host code (`challenge_objectives.rs`, `ftl_host.rs`, `hom_host.rs`, `race_host.rs`, `physics/settings.rs`): the objective flow passes, the points requirement and wipeout points, the Hall of Meat entity points loaders and the position DPO's slot, in `skate-sim` and `skate-vita`. The data comes from upstream's setup at `ae08cee9` (`../game_data/prepared-pr68-ae08`, with DLC). Details: `docs/phase5-results/PIN-ae08.md`.
+
+## Phase 5 C11f, C11g: the new career, the movies and the scenes (28 Nov to 14 Dec 2026)
+
+`skate-core/src/career/{boot, boot_flow, first_team_member, import_skater, welcome}.rs` are upstream's. `skate-ui/src/fe/welcome_host.rs` and `skate-vita/src/boot_flow.rs` follow upstream `run_boot_flow`; the movie file (`.skm2`, `skate-data/src/movie_pack.rs`), its bake (`vita-bake movies`) and its player (`skate-vita/src/{boot_movie, camera_preview}.rs`, `vita-render/src/video.rs`, the console's H.264 decoder) are ours. `skate-vita/src/{nis_scene, nis_host}.rs` follow upstream `nis_player.rs` without Bevy; `nis.pak`, the compact clips (`skate-data/src/scene_clip_compact.rs`) and the streamed reading are ours. `tools/post_audio.py` reads the scene lines upstream's setup leaves out.
+
+## Phase 5 C12: music (29 Nov 2026)
+
+`skate-audio/src/music/` is upstream's (PathFinder graphs, music zones, race music); `skate-vita/src/soundtrack.rs` follows upstream `game_audio/music.rs` and `music_zones.rs`, `skate-ui/src/fe/music_player_host.rs` upstream `music_player_host.rs`. `music.pak` and `music_live.pak` (`vita-bake music`, `music-live`) and streaming them from the card are ours. `docs/phase5-results/C12.md`.
+
+## Phase 5 CD: DLC (4 to 7 Dec 2026)
+
+Upstream's setup reads the player's own packages and prepares their maps, challenges and texts. `tools/cas_dlc.py` (the packages' clothes and boards), `tools/career_dlc_names.py` and the DLC maps in `vita-bake maps` / `district` are ours. `docs/phase5-results/CD.md`.
+
+## Phase 5 CF, CH, CU, CL, CM, CN, CS: the other challenge families (1 to 21 Dec 2026)
+
+The rules are upstream's `skate-core/src/challenges/` (`film_run`, `hom_run`, `one_up_run`, `lots`, `photo_select`, `results`, `teams` and the rest). The hosts in `skate-sim/src/challenges/` follow upstream `skate-game/src/{challenge_objectives, hom_host, one_up_host, ftl_host, race_host, contest_host}.rs`. Read from the player's own game files with upstream's readers, because upstream's setup leaves them out: `tools/{career_start_rows, otl_activities, signup_cameras, unlock_pictures, prepare_homscoring, prepare_cast_speech}.py`. Not retail: `rider_lines.rs` (an AI rider's lines come from the tricks its puppet starts) and `skate-vita/src/npc_camera.rs`. `docs/phase5-results/{CF, CH, CU, CS-survey, CM4}.md`.
+
+## Phase 5 CP2: the photo challenges' screens (23 Dec 2026)
+
+`skate-ui/src/fe/photo_host.rs` follows upstream `photo_picker.rs`, `skate-vita/src/photo_nis.rs` upstream `replay::ReelShot`, `vita-bake billboards` upstream `team_brand.rs` on the `.teambrand` files its setup writes. The picker's depth of field (`vita-render/src/focus.rs`) and the halved magazine pictures are ours.
+
+## Phase 5 pin moved: PR #68 `3a099ce9` (23 Dec 2026)
+
+`skate-core` and `skate-data` as upstream, ours kept where they meet. Team contests and races, the contests' commentary and out of bounds rules follow upstream `contest_host.rs` and `race_host.rs`. Ours, from retail's code and data: the missions' objects (`tools/mission_objects.py`), Flat Blaster's objects under the player (`contextual.rs`), the highlight reels (`reel.rs`), Free Play (`skate-vita/src/free_play.rs`), the water (`vita-bake water`, `vita-render/src/ripple.rs`), the scenes set on the ground (`vita-bake/src/scene_ground.rs`) and the 24 Dec fixes. `docs/phase5-results/PIN-3a09.md`.
+
+`tools/player_inputs.py` (ours) finds the DLC folder and the sound decoder for these tools, with upstream's package reader and the release upstream pins. Upstream's checkout is only read, never changed.
+
+## The player's own songs (24 Dec 2026)
+
+`crates/vita-music` is ours. It decodes with [minimp3](https://github.com/lieff/minimp3) (CC0), through the crate `minimp3-sys` 0.6.0 (MIT).
+
+## The career's scenes between challenges (24 December 2026)
+
+Ours (`docs/phase5-results/CS2.md`): `skate-vita/src/career_shows.rs`, the queue in `skate-ui/src/career_host.rs`, the `teleports` of `tools/career_start_rows.py`. The order comes from retail's code (`827D1480`, `827D16F0`, `827D1970`, `82DBACA0`); upstream logs these events and does not play them.

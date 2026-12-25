@@ -12,7 +12,10 @@ pub fn interpret_hits(packet: &GroundQueryPacket, hits: [Option<LineHit>; 7]) ->
             cross(Vector3::new(0., 1., 0.), packet.tangent),
         )),
     );
-    let kind = if (h(0) && h(1)) || h(4) {
+    // skate_vita: retail (82C20E54..82C20ED4) reads line 5 here, the one across just above the edge, as the grind's own
+    // classifier does (`grind_surface/classify.rs`). Upstream read line 4, the short one through the edge, which a coping
+    // on its deck always meets: no edge was ever a ledge, and nobody could drop in.
+    let kind = if (h(0) && h(1)) || h(5) {
         3
     } else if h(0) {
         if hits[2].is_some_and(|v| !(v.fraction >= 0.65)) {

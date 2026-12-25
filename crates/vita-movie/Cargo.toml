@@ -1,0 +1,15 @@
+[package]
+name = "vita-movie"
+description = "skate vita movie player: the hardware H.264 decoder and a stereo ADPCM voice on a baked .skm2 (Phase 5 C11f)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+skate-data = { path = "../skate-data" }
+skate-audio = { path = "../skate-audio", features = ["no-fma"] }
+
+[target.'cfg(target_os = "vita")'.dependencies]
+vitasdk-sys = { version = "0.3.3", features = ["SceVideodec_stub", "SceSysmem_stub", "SceGxm_stub", "SceAudio_stub", "SceLibKernel_stub", "SceKernelThreadMgr_stub"] }

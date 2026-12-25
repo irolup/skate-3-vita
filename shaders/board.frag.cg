@@ -1,0 +1,24 @@
+// skate vita LED boards (retail incandescent.backlituvscroll): lin = albedo^2 * brightness * exposure, no lightmap, then
+// the world's tone curve and fog (park.frag.cg). The scroll is in the water's vertex program.
+uniform sampler2D albedo;
+uniform float scale;    // brightness * exposure
+uniform float3 horizon; // display space
+
+// The colour grade (retail post FX colour matrix, `skate_core::colour_matrix`): near and far 3x4 rows, blended by
+// the vertex's depth weight; identity unless a record (the zombie cheat) is on.
+uniform float4 grade[6];
+float3 graded(float3 c, float w) {
+	float4 x = float4(c, 1.0f);
+	float3 n = float3(dot(grade[0], x), dot(grade[1], x), dot(grade[2], x));
+	float3 f = float3(dot(grade[3], x), dot(grade[4], x), dot(grade[5], x));
+	return lerp(n, f, w);
+}
+
+float4 main(float4 vUv : TEXCOORD0, float4 vTerms : TEXCOORD1) : COLOR {
+	float3 a = tex2D(albedo, vUv.xy).rgb;
+	float3 x = a * a * scale;
+	float3 t = saturate(1.0f - x);
+	float3 tm = max(x * 0.25f + 0.75f, 1.0f) - t * t;
+	float3 c = saturate(sqrt(max(tm * 0.5f, 0.0f)) * 1.41f);
+	return float4(graded(lerp(horizon, c, vTerms.x), vTerms.y), 1.0f);
+}

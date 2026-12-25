@@ -1,0 +1,11 @@
+// skate vita depth of field: a full-screen quad at one depth (the depth test leaves what is nearer sharp).
+uniform float depth; // normalized device depth
+
+void main(
+	float2 aPosition,
+	float2 out vUv : TEXCOORD0,
+	float4 out gl_Position : POSITION
+) {
+	gl_Position = float4(aPosition.x, aPosition.y, depth, 1.0f);
+	vUv = aPosition * 0.5f + 0.5f;
+}

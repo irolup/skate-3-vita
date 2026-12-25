@@ -33,6 +33,8 @@ impl FrontendHost {
             warn!("Game audio: {} has no patch tree in this install: the session marker is silent (run setup to refresh the audio)", table.bank);
             return None;
         };
+        #[cfg(target_os = "vita")]
+        println!("AUDIO_BANK splice {}: {} KiB", table.bank, pcm.iter().flatten().map(|p| p.channels.iter().map(|c| c.len() / 2).sum::<usize>()).sum::<usize>() >> 10);
         let mut runtime = native.shared.lock().ok()?;
         let rt = &mut *runtime;
         rt.splice.load_bank(&table.bank, bank, pcm, &mut rt.mixer);

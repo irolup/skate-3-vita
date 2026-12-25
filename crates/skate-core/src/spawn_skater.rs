@@ -69,7 +69,8 @@ impl Default for SpawnSkaterRules {
     fn default() -> Self {
         Self {
             companion_limit: 3,
-            items: vec![("SoloFreeskateOptions".into(), Mode::Freeskate), ("SkateWith".into(), Mode::SkateWith)],
+            // SoloFreeskate is the career menu's Free Play row, SoloFreeskateOptions the Free Play menu's.
+            items: vec![("SoloFreeskate".into(), Mode::Freeskate), ("SoloFreeskateOptions".into(), Mode::Freeskate), ("SkateWith".into(), Mode::SkateWith)],
             // fe record keys 0xF26173CBBC2075B4 / 0x4D927CD64CC8B818 / 0x17472B6D55E36C95 (b543); the first and last
             // are not named yet, so the select and tab sounds stand in. NOT RETAIL YET.
             sound_call: "core_a_button".into(),

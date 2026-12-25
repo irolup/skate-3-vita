@@ -17,6 +17,8 @@ pub(crate) fn face_index(retail: &str) -> Option<usize> {
 fn direction(suffix: &str) -> Option<()> {
     match suffix {
         "" | "_Up" | "_Down" | "_L" | "_Left" | "_R" | "_Right" => Some(()),
+        // Both ways (the tutorials' inline `<B:Stick_Left_L_R> to Turn`, device 28 Nov: the turn tip had no icon).
+        "_L_R" | "_U_D" => Some(()),
         // The replay editor's camera prompts: up / down (height) and the arrows (lens); shown as the plain D-pad.
         "_UpDown" | "_Arrows" => Some(()),
         _ => None,
@@ -43,7 +45,8 @@ pub(crate) fn known(retail: &str) -> bool {
 mod tests {
     #[test]
     fn the_replay_screens_names_have_prompts() {
-        for name in ["A", "Back", "DPad_Up", "Stick_Right_L", "L3_Click_hud", "DPad_UpDown_hud", "DPad_Arrows_hud", "R_Trigger"] {
+        for name in ["A", "Back", "DPad_Up", "Stick_Right_L", "L3_Click_hud", "DPad_UpDown_hud", "DPad_Arrows_hud", "R_Trigger",
+                     "Stick_Left_L_R", "Stick_Left_Down_hud"] {
             assert!(super::known(name), "{name}");
         }
         assert!(!super::known("Unknown"));

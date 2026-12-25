@@ -17,6 +17,7 @@ impl TrajectoryResult {
 
 pub(super) struct CameraTrajectory<'a> {
     pub world: &'a BoardWorld,
+    pub placed: Option<super::world_query::PlacedGround<'a>>,
     pub gravity: [f32; 4],
     pub result: &'a mut TrajectoryResult,
 }
@@ -31,7 +32,7 @@ impl TrajectoryCollisionRequest for CameraTrajectory<'_> {
             // 82DF92BC/82DF9304 set both maximum-error fractions to1.
             start_error: 1.0, end_error: 1.0,
         };
-        match query.collision_time(|start, end, radius| world_line(self.world, start, end, radius)) {
+        match query.collision_time(|start, end, radius| world_line(self.world, self.placed, start, end, radius)) {
             Ok(time) => { self.result.time = time; self.result.ready = true; }
             Err(error) => self.result.error = Some(error),
         }
@@ -40,8 +41,8 @@ impl TrajectoryCollisionRequest for CameraTrajectory<'_> {
     fn collision_time(&mut self) -> f32 { self.result.time }
 }
 
-fn world_line(world: &BoardWorld, start: [f32; 4], end: [f32; 4], radius: f32)
+fn world_line(world: &BoardWorld, placed: Option<super::world_query::PlacedGround>, start: [f32; 4], end: [f32; 4], radius: f32)
     -> Result<Option<[f32; 4]>, String> {
-    let hit = super::world_query::line(world, start, end, radius)?;
+    let hit = super::world_query::line_with(world, placed, start, end, radius)?;
     Ok((hit.hit != 0).then_some(hit.position))
 }

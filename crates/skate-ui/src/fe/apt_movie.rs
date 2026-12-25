@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub struct Frame {
     pub controls: Vec<Control>,
 }
+/// A movie's scripts by their offset.
+pub type Actions = BTreeMap<String, Vec<Instruction>>;
+
 #[derive(Clone, Deserialize)]
 pub struct Character {
     pub id: i32,
@@ -135,7 +138,7 @@ pub struct Movie {
     /// skate_vita (performance): the linked characters no library resolved (`linkage` values without a character),
     /// the ones a placement leaves absent; None = to compute again (characters or linkage changed).
     unresolved: Option<Arc<std::collections::BTreeSet<i32>>>,
-    pub actions: Arc<BTreeMap<String, Vec<Instruction>>>,
+    pub actions: Arc<Actions>,
     /// The retail action queue (ring buffer at global+24 -> +12): frame actions and most
     /// clip events go to the back (sub_82E78168), enterFrame to the front (sub_82E78240).
     pub pending: VecDeque<Pending>,
@@ -265,8 +268,14 @@ impl Movie {
     }
 
     fn load_text(json: &serde_json::Value, text_assets: crate::fe::apt_text::TextAssets) -> Result<Self, String> {
-        let characters: Vec<Character> =
-            serde_json::from_value(json["characters"].clone()).map_err(|e| e.to_string())?;
+        let characters = Vec::deserialize(&json["characters"]).map_err(|e| e.to_string())?;
+        let actions = Actions::deserialize(&json["actions"]).map_err(|e| e.to_string())?;
+        Self::from_parts(json, characters, actions, text_assets)
+    }
+
+    /// skate_vita (memory): a movie whose characters and actions were read straight into their types
+    /// (`hud_imports::MovieFile`): `json` holds the rest, its characters without their frames.
+    pub fn from_parts(json: &serde_json::Value, characters: Vec<Character>, actions: Actions, text_assets: crate::fe::apt_text::TextAssets) -> Result<Self, String> {
         let mut states = BTreeMap::new();
         for c in &characters {
             states.insert(c.id, display_states(c)?);
@@ -276,7 +285,7 @@ impl Movie {
             instances: Instances::default(),
             ticks: 0,
             unresolved: None,
-            actions: Arc::new(serde_json::from_value(json["actions"].clone()).map_err(|e| e.to_string())?),
+            actions: Arc::new(actions),
             pending: VecDeque::new(),
             immediate: VecDeque::new(),
             root: usize::MAX,
@@ -443,6 +452,19 @@ impl Movie {
         }
         Ok(id)
     }
+    /// A placed non-text clip's `_width` / `_height`: its natural bounds times the placement matrix's scale.
+    fn scaled_size(&self, vm: &mut Vm, id: usize, m: &[f32; 6]) -> Result<(), String> {
+        let Some(instance) = self.instances.get(&id) else { return Ok(()) };
+        let character = instance.character;
+        if self.characters.get(&character).is_none_or(|c| c.text.is_some()) {
+            return Ok(());
+        }
+        if let Some(b) = self.character_bounds(character, 0) {
+            vm.set(id, "_width", Value::Number(((b[2] - b[0]) * m[0].hypot(m[1])) as f64))?;
+            vm.set(id, "_height", Value::Number(((b[3] - b[1]) * m[2].hypot(m[3])) as f64))?;
+        }
+        Ok(())
+    }
     /// A script wrote `key` (`_xscale`, `_yscale`, `_rotation`, `_width`, `_height`) on a clip: record its
     /// transform. `_width` / `_height` of a non-text clip set the scale through its natural bounds (text fields
     /// keep their own `_width` meaning, the field box).
@@ -500,7 +522,7 @@ impl Movie {
         }
         out.filter(|o| o.iter().all(|v| v.is_finite()))
     }
-    /// TextField.setTextFormat / setNewTextFormat: the format's colour becomes the field's text colour; on a field
+    /// TextField.setTextFormat / setNewTextFormat: the format's color becomes the field's text color; on a field
     /// made by createTextField its font, size and alignment replace the field's own (authored fields keep theirs).
     /// NOT RETAIL YET: standard AS2 semantics, whole field.
     pub fn set_text_format(&mut self, vm: &mut Vm, id: usize, format: usize) -> Result<(), String> {
@@ -524,7 +546,7 @@ impl Movie {
             if let Value::Number(size) = size {
                 text["font_height"] = size.into();
             }
-            // 82CA23B4: 1 right, 2 / 3 centred, else left.
+            // 82CA23B4: 1 right, 2 / 3 centered, else left.
             match align.as_str() {
                 "center" => text["alignment"] = 2.into(),
                 "right" => text["alignment"] = 1.into(),
@@ -553,7 +575,7 @@ impl Movie {
         let height = text["font_height"].as_f64().ok_or("Invalid text size")? as f32;
         let width = font.width(&value, height);
         vm.set(id, "textWidth", Value::Number(width as f64))?;
-        // NOT RETAIL YET: one line of the font size (button_menu centres its labels with textHeight); multi-line
+        // NOT RETAIL YET: one line of the font size (button_menu centers its labels with textHeight); multi-line
         // measurement is not decoded.
         vm.set(id, "textHeight", Value::Number(height as f64))?;
         let bounds = character.bounds.ok_or("Missing text bounds")?;
@@ -566,22 +588,82 @@ impl Movie {
             value.split('\n').count().max(1)
         };
         vm.set(id, "maxscroll", Value::Number(lines as f64))?;
-        // The field's authored height (core_menu centres its DLC label with `_height`).
+        // The field's authored height (core_menu centers its DLC label with `_height`).
         // NOT RETAIL YET: retail's autosize height (line height vs field) is not decoded; single-line labels
         // keep the field height here.
         vm.set(id, "_height", Value::Number((bounds[3] - bounds[1]) as f64))?;
         let autosize = vm.get(id, "autoSize").text();
-        vm.set(
-            id,
-            "_width",
-            Value::Number(
-                if autosize == "left" || autosize == "right" || autosize == "center" {
-                    width
-                } else {
-                    bounds[2] - bounds[0]
-                } as f64,
-            ),
-        )?;
+        let autosized = autosize == "left" || autosize == "right" || autosize == "center";
+        vm.set(id, "_width", Value::Number(if autosized { width } else { bounds[2] - bounds[0] } as f64))?;
+        if autosized {
+            self.resize_parents(vm, id)?;
+        }
+        Ok(())
+    }
+
+    /// A clip's bounds from its live children (the bounds walk 82E59C28; clip-depth children left out): an autosized
+    /// text field counts with its measured width, anchored by its autoSize side.
+    fn live_bounds(&self, vm: &Vm, id: usize, depth: usize) -> Option<[f32; 4]> {
+        if depth > 16 {
+            return None;
+        }
+        let instance = self.instances.get(&id)?;
+        let c = self.characters.get(&instance.character)?;
+        if c.text.is_some() {
+            let b = c.bounds?;
+            let w = vm.get(id, "_width").number() as f32;
+            if !w.is_finite() {
+                return Some(b);
+            }
+            return Some(match vm.get(id, "autoSize").text().as_str() {
+                "left" => [b[0], b[1], b[0] + w, b[3]],
+                "right" => [b[2] - w, b[1], b[2], b[3]],
+                "center" => {
+                    let m = (b[0] + b[2]) / 2.0;
+                    [m - w / 2.0, b[1], m + w / 2.0, b[3]]
+                }
+                _ => b,
+            });
+        }
+        if let Some(b) = c.bounds {
+            return Some(b);
+        }
+        let mut out: Option<[f32; 4]> = None;
+        for &child in instance.children.values() {
+            let Some(p) = self.instances.get(&child).and_then(|i| i.placement.as_ref()) else { continue };
+            if p.clip_depth >= 0 {
+                continue;
+            }
+            let Some(b) = self.live_bounds(vm, child, depth + 1) else { continue };
+            let m = p.matrix;
+            for (x, y) in [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])] {
+                let (tx, ty) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                out = Some(match out {
+                    Some(o) => [o[0].min(tx), o[1].min(ty), o[2].max(tx), o[3].max(ty)],
+                    None => [tx, ty, tx, ty],
+                });
+            }
+        }
+        out.filter(|o| o.iter().all(|v| v.is_finite()))
+    }
+
+    /// An autosized field changed width: the `_width` / `_height` of the sprite holding it follow (the table's header
+    /// cells justify by their clip's `_width`; docs/hails-additions/42-challenges.md#results-table-header-widths).
+    /// skate_vita (Phase 5 C6, performance): upstream climbed up to 16 levels, finding each parent by scanning every clip
+    /// and measuring its whole subtree, on every text change: the Challenge Map's list fill went from 5.8 to 17 to 35 ms a
+    /// frame on the device with spikes of 0.5 to 2.7 s. Here the parent is the clip's `_parent` (no scan) and only that
+    /// one level follows, which is the header cell's clip, the case the PR needed.
+    fn resize_parents(&self, vm: &mut Vm, id: usize) -> Result<(), String> {
+        let Value::Object(parent) = vm.get(id, "_parent") else { return Ok(()) };
+        let Some(instance) = self.instances.get(&parent) else { return Ok(()) };
+        if self.characters.get(&instance.character).is_none_or(|c| c.text.is_some() || c.bounds.is_some()) {
+            return Ok(());
+        }
+        let Some(b) = self.live_bounds(vm, parent, 0) else { return Ok(()) };
+        let scale = |k: &str| Some(vm.get(parent, k).number() as f32).filter(|v| v.is_finite()).unwrap_or(100.0) / 100.0;
+        let (sx, sy) = (scale("_xscale"), scale("_yscale"));
+        vm.set(parent, "_width", Value::Number(((b[2] - b[0]) * sx) as f64))?;
+        vm.set(parent, "_height", Value::Number(((b[3] - b[1]) * sy) as f64))?;
         Ok(())
     }
     /// Queues every handler of `events` whose flags include `event` (record order, as the
@@ -740,6 +822,10 @@ impl Movie {
             }
             if old.is_none_or(|old| old.matrix != placement.matrix) && !self.scaled.contains_key(&child) {
                 seed_scale(vm, child, &placement.matrix)?;
+                // `_width` / `_height` are the bounds in the parent's space, so the placement's own scale counts
+                // (unlockoverlay sizes its panel from mMilestone's `_height`, placed at y-scale 1.45: unscaled, the
+                // panel ended inside the milestone bar).
+                self.scaled_size(vm, child, &placement.matrix)?;
             }
             if !placement.name.is_empty() {
                 vm.set(id, &placement.name, Value::Object(child))?;
@@ -912,6 +998,62 @@ impl Movie {
         Ok(Some(child))
     }
 
+    /// A createEmptyMovieClip clip under one of this movie's clips joins the display tree as an empty sprite (same
+    /// script object, its depth as a script depth), so clips can be attached into it and it draws (the table control
+    /// builds its rows this way: row_N empty clips holding attached cells). Standard AS2; NOT RETAIL YET.
+    pub fn adopt_empty(&mut self, vm: &mut Vm, id: usize, parent: usize, depth: i32) -> Result<bool, String> {
+        if self.instances.contains_key(&id) || !self.instances.contains_key(&parent) {
+            return Ok(self.instances.contains_key(&id));
+        }
+        const EMPTY: &str = "__createEmptyMovieClip";
+        let character = match self.linkage.get(EMPTY) {
+            Some(c) => *c,
+            None => {
+                let c = self.fresh_character();
+                let empty = Character { id: c, type_name: "sprite".into(), frames: vec![Frame { controls: Vec::new() }], text: None, bounds: None };
+                Arc::make_mut(&mut self.states).insert(c, display_states(&empty)?);
+                Arc::make_mut(&mut self.characters).insert(c, empty);
+                self.linkage.insert(EMPTY.into(), c);
+                c
+            }
+        };
+        let name = vm.get(id, "_name").text();
+        // Scale / rotation the script set before the clip joined keep their values.
+        let set: Vec<&str> = ["_xscale", "_yscale", "_rotation"].into_iter().filter(|k| vm.get(id, k) != Value::Undefined).collect();
+        if set.is_empty() {
+            seed_scale(vm, id, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0])?;
+        }
+        self.instances.insert(id, Instance {
+            character,
+            frame: 0,
+            playing: false,
+            children: BTreeMap::new(),
+            placement: Some(Placement {
+                character,
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                color: [255, 255, 255, 255, 0, 0, 0, 0],
+                ratio: 0.0,
+                name,
+                clip_depth: -1,
+                blend_mode: 0,
+                clip_actions: Vec::new(),
+            }),
+            cursor: None,
+            born: self.ticks,
+            settled: None,
+        });
+        let key = depth.saturating_add(SCRIPT_DEPTH);
+        self.instances.get_mut(&parent).unwrap().children.insert(key, id);
+        self.unsettle(parent);
+        self.attached.insert(id);
+        // Its position is the script's (_x / _y), never a timeline's.
+        self.script_moved.insert(id);
+        for k in set {
+            self.transform_changed(vm, id, k)?;
+        }
+        Ok(true)
+    }
+
     pub fn method(
         &mut self,
         vm: &mut Vm,
@@ -990,16 +1132,20 @@ impl Movie {
                 self.script_moved.insert(child);
                 return Ok(true);
             }
-            "stop" => self.instances.get_mut(&id).unwrap().playing = false,
+            "stop" => {
+                self.instances.get_mut(&id).unwrap().playing = false;
+            }
             "play" => self.instances.get_mut(&id).unwrap().playing = true,
             "gotoAndPlay" | "gotoAndStop" => {
                 let c = &self.characters[&self.instances[&id].character];
                 let frame = match args.first().ok_or("APT goto requires frame")? {
-                    // An unknown label leaves the clip where it is (Flash behaviour; retail not traced), so a
-                    // menu item with an icon name the movie lacks does not stop the whole movie.
+                    // An unknown label leaves the clip where it is (Flash behavior; retail not traced), so a
+                    // menu item with an icon name the movie lacks does not stop the whole movie. Labels match
+                    // without case, as AS2's do: hudcountdown's GO is `gotoAndStop(FELanguage.GetLanguage())`
+                    // ("english") on the label "English".
                     Value::Text(label) => match c.frames.iter().position(|f| {
                         f.controls.iter().any(|control| {
-                            control.type_name == "frame_label" && control.label.as_deref() == Some(label)
+                            control.type_name == "frame_label" && control.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(label))
                         })
                     }) {
                         Some(frame) => frame,
@@ -1018,7 +1164,16 @@ impl Movie {
                         (frame as usize).saturating_sub(1)
                     }
                 };
-                self.seek(vm, id, frame, 0)?;
+                // Retail 82E5ADF0 does nothing when the clip is on that frame already: its actions do not run again, so
+                // its own `stop()` does not cancel the play (fmv_popup's HideMovieSkip). Any other frame queues its
+                // actions and a `stop()` there holds (the pause menu's progress panel: "welcome", "progress", "finish").
+                //
+                // A clip placed this tick still has its first frame's actions to come in retail (82E5B640: the parent's are
+                // queued before its children tick); ours have run already, so they are queued again.
+                let instance = &self.instances[&id];
+                if frame != instance.frame || instance.born == self.ticks {
+                    self.seek(vm, id, frame, 0)?;
+                }
                 self.instances.get_mut(&id).unwrap().playing = method == "gotoAndPlay";
             }
             _ => return Ok(false),

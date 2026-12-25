@@ -65,6 +65,52 @@ pub(crate) fn line_in_rows(world: &BoardWorld, start: [f32; 3], end: [f32; 3], r
     }
     nearest
 }
+/// skate_vita (Object Dropper): the fixed pieces placed in the world. Their collision is in the prop layer beside the
+/// props', and retail's park pieces are world geometry: whatever asks the static world (the camera, a prop's ground)
+/// asks these rows too, and not the props'.
+#[derive(Clone, Copy)]
+pub(crate) struct PlacedGround<'a> {
+    pub world: &'a BoardWorld,
+    /// The pieces' rows of `world`, sorted.
+    pub rows: &'a [std::ops::Range<usize>],
+}
+
+impl PlacedGround<'_> {
+    pub fn holds(&self, row: usize) -> bool {
+        let next = self.rows.partition_point(|r| r.start <= row);
+        next > 0 && self.rows[next - 1].contains(&row)
+    }
+
+    /// [`line`] against the placed pieces alone.
+    pub fn line(&self, start: [f32; 4], end: [f32; 4], radius: f32) -> Option<FatLineResult> {
+        let start = vector(start);
+        let delta = Vector3::new(end[0] - start.x, end[1] - start.y, end[2] - start.z);
+        let mut nearest: Option<FatLineResult> = None;
+        for (row, entry) in self.world.line_candidates(start, vector(end), radius) {
+            if !self.holds(row) {
+                continue;
+            }
+            let mut hit = TriangleLineHit { position: Vector3::ZERO, normal: Vector3::ZERO, fraction: 0.0, volume_parameter: [0.0; 3] };
+            if triangle_segment(&mut hit, start, delta, entry.triangle.vertices, radius, 0.0) {
+                let fraction = hit.fraction.clamp(0.0, 1.0);
+                if nearest.is_none_or(|n| fraction < n.fraction) {
+                    nearest = Some(FatLineResult { position: lanes(hit.position), normal: lanes(entry.triangle.feature.normal), fraction, hit: 1, surface: entry.tag });
+                }
+            }
+        }
+        nearest
+    }
+}
+
+/// [`line`] against the map and the placed pieces: the nearer hit.
+pub(crate) fn line_with(world: &BoardWorld, placed: Option<PlacedGround>, start: [f32; 4], end: [f32; 4], radius: f32) -> Result<FatLineResult, String> {
+    let hit = line(world, start, end, radius)?;
+    Ok(match placed.and_then(|p| p.line(start, end, radius)) {
+        Some(on) if hit.hit == 0 || on.fraction < hit.fraction => on,
+        _ => hit,
+    })
+}
+
 pub(super) fn no_hit() -> FatLineResult {
     FatLineResult { position: [0.0; 4], normal: [0.0; 4], fraction: 0.0, hit: 0, surface: 0 }
 }

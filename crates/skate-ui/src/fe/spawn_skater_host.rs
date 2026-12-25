@@ -3,8 +3,8 @@
 //! this host queues (screen states, actions, sounds) after the movie call returns.
 //!
 //! skate_vita: the groups come from the living world's skater profiles, not upstream's character library
-//! (`custom_models`, no player character swap on the Vita): Free Play lists only You, Call Skater the pros retail
-//! keeps for it (owner, 2026-10-24).
+//! (`custom_models`): Free Play lists You, the joined teammates, the unlocked pros and other skaters (retail's filter
+//! 8264D6C8), Call Skater the teammates and the pros retail keeps for it.
 use crate::fe::apt_vm::{to_integer, Value, Vm};
 use skate_core::spawn_skater::{Action, Group, SpawnSkater, SpawnSkaterRules};
 
@@ -89,6 +89,38 @@ pub fn callable(profiles: &[u8]) -> Vec<Callable> {
         .collect()
 }
 
+/// A skater Free Play can be played as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Playable {
+    pub key: String,
+    pub name_id: String,
+    /// The character record's name: what the unlock store holds (kind 1, 8264D6C8), and the stance table.
+    pub record: String,
+    /// The "ip" class (Other Skaters), else a pro.
+    pub other: bool,
+}
+
+/// Every pro and "ip" skater of the profiles (retail's two classes of 8264D6C8), in the order of their keys; the game keeps the unlocked
+/// ones whose model it has.
+pub fn playable(profiles: &[u8]) -> Vec<Playable> {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(profiles) else { return Vec::new() };
+    let mut out: Vec<Playable> = doc["characters"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, c)| {
+            let other = match c["parent"].as_str()? {
+                "pro_skaters" => false,
+                "ip" => true,
+                _ => return None,
+            };
+            Some(Playable { key: key.clone(), name_id: c["name_id"].as_str()?.to_owned(), record: c["recipe"].as_str()?.to_owned(), other })
+        })
+        .collect();
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
 /// skate_vita: the limit popup's text for a cap other than retail's 3 (`ID_CALL_SKATER_LIMIT_REACHED` says "There are
 /// already three skaters called. Please dismiss one before calling another."), as a literal (`#`); None at 3.
 pub fn limit_text(limit: usize) -> Option<String> {
@@ -100,8 +132,7 @@ pub fn limit_text(limit: usize) -> Option<String> {
 }
 
 /// The groups: You (Free Play, retail save slot 0) and the callable pros (Call Skater). Retail headers (b544).
-/// skate_vita: no pros / IP / imported groups in Free Play (no player character swap on the Vita).
-pub fn groups(callable: &[Callable]) -> Vec<Group> {
+pub fn groups(callable: &[Callable], members: &[String], playable: &[Playable]) -> Vec<Group> {
     use skate_core::spawn_skater::{Entry, Mode, Skater};
     // NOT RETAIL YET: the You row's label (82558BD0's vt+0xC) is not read.
     let you = Group {
@@ -116,7 +147,31 @@ pub fn groups(callable: &[Callable]) -> Vec<Group> {
         modes: vec![Mode::SkateWith],
         entries: callable.iter().map(|c| Entry { skater: Skater::Character(c.key.clone()), label: c.name_id.clone() }).collect(),
     };
-    vec![you, call]
+    // Retail's teammates group (key 1, ID_CIC_TEAMMATES) follows You: each joined teammate, labelled with its name
+    // (`members` = the team screen's list, member 0 the player). Called by the living world's `teammate_0n` row.
+    // NOT RETAIL YET: upstream also needs the slot to hold a look; here a joined teammate is enough (C11d).
+    let teammates = Group {
+        id: "teammates".into(),
+        header: "ID_CIC_TEAMMATES".into(),
+        modes: vec![Mode::SkateWith, Mode::Freeskate],
+        entries: members.iter().enumerate().skip(1)
+            .map(|(n, name)| Entry { skater: Skater::Character(format!("teammate_0{n}")), label: format!("#{name}") }).collect(),
+    };
+    let mut groups = vec![you];
+    if !teammates.entries.is_empty() {
+        groups.push(teammates);
+    }
+    groups.push(call);
+    for (id, header, other) in [("pros", "ID_CIC_PRO_SKATERS", false), ("ip", "ID_CIC_IP_SKATERS", true)] {
+        groups.push(Group {
+            id: id.into(),
+            header: header.into(),
+            modes: vec![Mode::Freeskate],
+            entries: playable.iter().filter(|p| p.other == other)
+                .map(|p| Entry { skater: Skater::Character(p.key.clone()), label: p.name_id.clone() }).collect(),
+        });
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -133,8 +188,30 @@ mod tests {
             "e":{"parent":"pro_skaters","name_id":"ID_E","fields":{"Hash_CABC362B1B05CA19":true}}}}"#;
         let keys: Vec<_> = callable(json).into_iter().map(|c| c.key).collect();
         assert_eq!(keys, ["a", "d"]);
-        let g = groups(&callable(json));
-        assert_eq!(g[1].entries[1].label, "ID_D");
+        let g = groups(&callable(json), &["Me".into()], &[]);
+        assert_eq!(g[1].entries[1].label, "ID_D", "no teammates joined: You, then the pros");
+        let g = groups(&callable(json), &["Me".into(), "Ana".into(), "Bo".into()], &[]);
+        let teammates = g.iter().find(|g| g.id == "teammates").unwrap();
+        assert_eq!(g.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["you", "teammates", "pros_call", "pros", "ip"]);
+        assert_eq!((teammates.entries[0].label.as_str(), teammates.entries[1].skater.clone()),
+            ("#Ana", skate_core::spawn_skater::Skater::Character("teammate_02".into())));
+    }
+
+    #[test]
+    fn free_play_lists_you_the_teammates_the_pros_and_the_others() {
+        use skate_core::spawn_skater::{Mode, SpawnSkater};
+        let json = br#"{"characters":{
+            "zed":{"parent":"pro_skaters","name_id":"ID_Z","recipe":"zed"},
+            "abe":{"parent":"pro_skaters","name_id":"ID_A","recipe":"abe_x"},
+            "cuz":{"parent":"ip","name_id":"ID_CUZ","recipe":"cuz"},
+            "cuz_can":{"parent":"ip_prop","name_id":null,"recipe":"cuz_can"},
+            "amb":{"parent":"ambient_skaters","name_id":"ID_M","recipe":"m"}}}"#;
+        let list = playable(json);
+        assert_eq!(list.iter().map(|p| (p.key.as_str(), p.record.as_str(), p.other)).collect::<Vec<_>>(),
+            [("abe", "abe_x", false), ("cuz", "cuz", true), ("zed", "zed", false)]);
+        let screen = SpawnSkater::open(Mode::Freeskate, &groups(&[], &["Me".into(), "Ana".into()], &list), Vec::new());
+        assert_eq!(screen.rows().iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
+            ["ID_FREESKATE_YOU_HEADER", "#You", "ID_CIC_TEAMMATES", "#Ana", "ID_CIC_PRO_SKATERS", "ID_A", "ID_Z", "ID_CIC_IP_SKATERS", "ID_CUZ"]);
     }
 
     #[test]

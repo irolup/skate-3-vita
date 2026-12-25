@@ -14,6 +14,10 @@ skate-core = { path = "../skate-core" }
 skate-data = { path = "../skate-data" }
 serde_json.workspace = true
 
+[dev-dependencies]
+# Data-gated tests that boot the front end from the Vita's ui.pak (`SKATEVITA=<pack folder>`).
+vita-pack = { path = "../vita-pack" }
+
 [features]
 # skate_vita (R2 performance): the front end's phase timers (`fe::profile`).
 fe-profile = []

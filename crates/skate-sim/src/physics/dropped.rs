@@ -20,10 +20,15 @@ pub(crate) struct CatalogItem {
     pub props: bool,
     /// Template-space collision triangles.
     pub local: Vec<[Vector3; 3]>,
-    /// The shape's commonest surface (the prop layer takes one per instance).
+    /// The shape's commonest surface (an instance without `native` faces has one).
     pub surface: u32,
+    /// The shape's own edge codes and surface of every triangle (empty: no shape).
+    pub native: crate::skate_world::NativeFaces,
     pub rails: Vec<PropRail>,
     pub type_data: Option<DmoType>,
+    /// The template's authored grab splines (the sidecar's `grab_splines`), what makes a dropped prop grabbable like
+    /// the same prop on a map that authors them.
+    pub grab_splines: Vec<crate::living_world::vehicles::CarGrabSpline>,
 }
 
 fn dir(asset_root: &std::path::Path, props: bool) -> std::path::PathBuf {
@@ -34,14 +39,15 @@ fn dir(asset_root: &std::path::Path, props: bool) -> std::path::PathBuf {
 pub(crate) fn load_item(asset_root: &std::path::Path, props: bool, template: &str) -> Result<CatalogItem, String> {
     let dir = dir(asset_root, props);
     let read = |ext: &str| skate_data::vfs::read(&dir.join(format!("{template}.{ext}")));
-    let (local, surface) = match read("shape").ok().map(|b| crate::catalog_shapes::decode(&b)).transpose()?.and_then(|s| s.into_values().next()) {
+    let (local, surface, native) = match read("shape").ok().map(|b| crate::catalog_shapes::decode(&b)).transpose()?.and_then(|s| s.into_values().next()) {
         Some(shape) => {
             let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
             for &s in &shape.surfaces {
                 *counts.entry(s).or_default() += 1;
             }
             let surface = counts.into_iter().max_by_key(|&(s, n)| (n, std::cmp::Reverse(s))).map_or(0, |(s, _)| s);
-            (shape.triangles.iter().map(|t| t.map(|p| Vector3::new(p[0], p[1], p[2]))).collect(), surface)
+            let local = shape.triangles.iter().map(|t| t.map(|p| Vector3::new(p[0], p[1], p[2]))).collect();
+            (local, surface, crate::skate_world::NativeFaces { edges: shape.edges, surfaces: shape.surfaces, fuse: shape.fuse })
         }
         None => {
             let package = skate_data::prop_package::decode(&read("props").map_err(|e| format!("{template}.props: {e}"))?)?;
@@ -50,7 +56,7 @@ pub(crate) fn load_item(asset_root: &std::path::Path, props: bool, template: &st
                 let p = v[i as usize].position;
                 Vector3::new(p[0], p[1], p[2])
             })).collect();
-            (local, 0)
+            (local, 0, Default::default())
         }
     };
     let json_path = dir.join(format!("{template}.json"));
@@ -61,7 +67,8 @@ pub(crate) fn load_item(asset_root: &std::path::Path, props: bool, template: &st
         None => Vec::new(),
     };
     let type_data = if props { crate::skate_world::load_types(asset_root, &json_path, template).and_then(|mut t| t.remove(template)) } else { None };
-    Ok(CatalogItem { template: template.to_owned(), props, local, surface, rails, type_data })
+    let grab_splines = if props { sidecar["grab_splines"].get(template).map(crate::living_world::vehicles::parse_grab_splines).unwrap_or_default() } else { Vec::new() };
+    Ok(CatalogItem { template: template.to_owned(), props, local, surface, native, rails, type_data, grab_splines })
 }
 
 /// A dropped item in the world.
@@ -95,6 +102,37 @@ impl GamePhysics {
         self.car_rails = PropRailPoses(all);
     }
 
+    /// The placed terrain pieces' collision, as part of the static world (None: nothing placed).
+    pub(crate) fn placed_ground(&self) -> Option<crate::camera::world_query::PlacedGround<'_>> {
+        let layer = self.prop_layer.as_ref().filter(|_| !self.placed_rows.is_empty())?;
+        Some(crate::camera::world_query::PlacedGround { world: layer.world(), rows: &self.placed_rows })
+    }
+
+    /// Something was placed, moved or taken away: the rows of the pieces, for the camera and the props' own contacts.
+    fn refresh_placed_rows(&mut self) {
+        let Some(layer) = self.prop_layer.as_ref() else { return };
+        let pieces = self.dropped.values().filter_map(|d| match d {
+            Dropped::Terrain { instance, .. } => Some(*instance),
+            Dropped::Prop { .. } => None,
+        });
+        let mut rows: Vec<_> = pieces.chain(self.covers.values().copied()).filter_map(|i| layer.instances().get(i).map(|i| i.range.clone())).filter(|r| !r.is_empty()).collect();
+        rows.sort_by_key(|r| r.start);
+        if let Some(dynamics) = self.prop_dynamics.as_mut().map(super::shared_mut) {
+            dynamics.set_placed_rows(rows.clone());
+        }
+        self.placed_rows = rows;
+    }
+
+    /// The props standing on (or against) placed piece `instance` lose their rest: it goes or moves.
+    fn wake_on(&mut self, instance: usize) {
+        let (Some(layer), Some(dynamics)) = (self.prop_layer.as_ref(), self.prop_dynamics.as_mut().map(super::shared_mut)) else { return };
+        let Some(range) = layer.instances().get(instance).map(|i| i.range.clone()) else { return };
+        let corners = layer.world().triangles()[range].iter().flat_map(|t| t.triangle.vertices);
+        if let Some(bounds) = skate_core::physics::board_world::query_metadata::Bounds::from_points(corners) {
+            dynamics.wake_in(bounds.expanded(RESTING));
+        }
+    }
+
     /// Drops `item` at `pose` as scene item `id` (the editor's id). Returns false when the world refused it.
     pub(crate) fn drop_item(&mut self, id: u32, item: &CatalogItem, pose: &Affine) -> bool {
         if self.dropped.contains_key(&id) {
@@ -111,17 +149,20 @@ impl GamePhysics {
                 linear_velocity: Vector3::ZERO,
                 angular_velocity: Vector3::ZERO,
             };
-            let Some(body) = self.spawn_runtime_prop(&spec, item.surface) else { return false };
+            let Some(body) = self.spawn_shaped_prop(&spec, item.surface, &item.native) else { return false };
             // Placed on the ground it rests asleep, as the map's own props load (`initially_awake` off), until something
             // touches it; placed in the air it stays awake and falls. NOT RETAIL YET (D6d device measurement: 46
             // placed props kept awake took the sim tick from 11 to 51 ms; retail's placed DMO wake state is not read).
             let base = origin(pose);
             let (start, end) = ([base.x, base.y + RESTING, base.z, 0.0], [base.x, base.y - RESTING, base.z, 0.0]);
-            let on_ground = crate::camera::world_query::line(&self.world, start, end, 0.0).is_ok_and(|h| h.hit != 0);
+            let on_ground = crate::camera::world_query::line_with(&self.world, self.placed_ground(), start, end, 0.0).is_ok_and(|h| h.hit != 0);
             if let Some(dynamics) = self.prop_dynamics.as_mut().map(super::shared_mut) {
                 if !item.rails.is_empty() {
                     dynamics.add_grind_rails(&item.template, item.rails.clone());
                 }
+                // The map's own props get their grab splines at load (`set_grab_splines`); a dropped one gets its
+                // template's from the catalogue, or it could not be grabbed (no grab-scene object).
+                dynamics.set_body_grab_splines(body, item.grab_splines.clone());
                 if on_ground {
                     if let Some(instance) = dynamics.teleport(body, base, Basis3 { columns: columns(pose) }) {
                         if let Some(layer) = self.prop_layer.as_mut() {
@@ -133,6 +174,8 @@ impl GamePhysics {
                 }
             }
             self.dropped.insert(id, Dropped::Prop { body });
+            // The first prop of a map without any has just made the dynamics.
+            self.refresh_placed_rows();
             return true;
         }
         if self.prop_layer.is_none() {
@@ -145,7 +188,7 @@ impl GamePhysics {
             }
         }
         let Some(layer) = self.prop_layer.as_mut() else { return false };
-        let instance = match layer.add_instance(id, item.local.clone(), item.surface, columns(pose), origin(pose)) {
+        let instance = match layer.add_piece(id, item.local.clone(), item.surface, &item.native, columns(pose), origin(pose)) {
             Ok(instance) => instance,
             Err(error) => {
                 tracing::warn!("SKATE_DROP: {}: {error}", item.template);
@@ -162,12 +205,16 @@ impl GamePhysics {
         });
         self.dropped.insert(id, Dropped::Terrain { instance, rails });
         self.refresh_dropped_rails();
+        self.refresh_placed_rows();
         tracing::info!("SKATE_DROP id={id} template={} instance={instance}", item.template);
         true
     }
 
     /// Moves dropped item `id` to `pose` (a prop is set down there at rest).
     pub(crate) fn move_dropped(&mut self, id: u32, pose: &Affine) -> bool {
+        if let Some(Dropped::Terrain { instance, .. }) = self.dropped.get(&id) {
+            self.wake_on(*instance);
+        }
         match self.dropped.get_mut(&id) {
             Some(Dropped::Terrain { instance, rails }) => {
                 let instance = *instance;
@@ -189,16 +236,27 @@ impl GamePhysics {
         }
     }
 
+    /// Sets a dropped prop down at `pose` at rest, whatever is under it: a challenge's objects come from placement records
+    /// like the map's own props, which load asleep. Awake, one placed where the ground is not streamed in fell out of
+    /// the world before the player got there (Flat Blaster's dumpster, 100 m from the sign-up).
+    pub(crate) fn rest_dropped(&mut self, id: u32, pose: &Affine) {
+        if matches!(self.dropped.get(&id), Some(Dropped::Prop { .. })) {
+            self.move_dropped(id, pose);
+        }
+    }
+
     /// Takes dropped item `id` out of the world.
     pub(crate) fn remove_dropped(&mut self, id: u32) -> bool {
         match self.dropped.remove(&id) {
             Some(Dropped::Terrain { instance, .. }) => {
+                self.wake_on(instance);
                 if let Some(layer) = self.prop_layer.as_mut() {
                     if let Err(error) = layer.retire_instance(instance, HELD_PARK) {
                         tracing::warn!("SKATE_DROP: retire {id}: {error}");
                     }
                 }
                 self.refresh_dropped_rails();
+                self.refresh_placed_rows();
                 true
             }
             Some(Dropped::Prop { body }) => self.remove_runtime_prop(body),
@@ -219,6 +277,75 @@ impl GamePhysics {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// skate_vita (CS, 7 Dec): a park piece moved off its baked pose gets its catalogue item's whole collision shape at
+    /// `pose`, a fixed instance of the prop layer (no render data, no rails: the moved rows and rails stay the piece's).
+    /// The piece's baked rows are fused (park_bake): a face its baked neighbour covered has no collision, so moved alone
+    /// they had holes (film_univ_09's start under startpark_progression landed inside a stack of decks). None: the
+    /// piece is back at its baked pose or gone, and its cover goes.
+    pub(crate) fn cover_moved_piece(&mut self, id: u32, cover: Option<(&CatalogItem, &Affine)>) {
+        if let Some(instance) = self.covers.remove(&id) {
+            self.wake_on(instance);
+            if let Some(layer) = self.prop_layer.as_mut() {
+                if let Err(error) = layer.retire_instance(instance, HELD_PARK) {
+                    tracing::warn!("SKATE_DROP: uncover {id}: {error}");
+                }
+            }
+            self.refresh_placed_rows();
+        }
+        let Some((item, pose)) = cover else { return };
+        if item.local.is_empty() {
+            return;
+        }
+        if self.prop_layer.is_none() {
+            match crate::skate_world::PropCollisionLayer::empty(self.settings.floor_material) {
+                Ok(layer) => self.prop_layer = Some(layer),
+                Err(error) => {
+                    tracing::warn!("SKATE_DROP: empty layer: {error}");
+                    return;
+                }
+            }
+        }
+        let Some(layer) = self.prop_layer.as_mut() else { return };
+        match layer.add_piece(id, item.local.clone(), item.surface, &item.native, columns(pose), origin(pose)) {
+            Ok(instance) => {
+                self.covers.insert(id, instance);
+                self.refresh_placed_rows();
+            }
+            Err(error) => tracing::warn!("SKATE_DROP: cover {id} ({}): {error}", item.template),
+        }
+    }
+
+    /// Whether a park piece stands on its cover.
+    pub(crate) fn is_covered(&self, id: u32) -> bool {
+        self.covers.contains_key(&id)
+    }
+
+    /// Welds one group of touching pieces (`PropCollisionLayer::weld`): each with its scene id, item and pose, and
+    /// whether it takes the result (else it is there for the others).
+    pub(crate) fn weld_pieces(&mut self, pieces: &[(u32, &CatalogItem, Affine, bool)]) -> Result<(), String> {
+        let instance = |id: u32| match self.dropped.get(&id) {
+            Some(Dropped::Terrain { instance, .. }) => Some(*instance),
+            _ => self.covers.get(&id).copied(),
+        };
+        let mut floors: Vec<f32> = pieces.iter().map(|p| p.2[10]).collect();
+        floors.sort_by(f32::total_cmp);
+        floors.dedup_by(|a, b| (*a - *b).abs() < 0.02);
+        let list: Vec<_> = pieces
+            .iter()
+            .map(|(id, item, pose, out)| crate::skate_world::PlacedPiece {
+                instance: out.then(|| instance(*id)).flatten(),
+                local: &item.local,
+                native: &item.native,
+                basis: columns(pose),
+                translation: origin(pose),
+            })
+            .collect();
+        let Some(layer) = self.prop_layer.as_mut() else { return Ok(()) };
+        layer.weld(&list, &floors)?;
+        self.refresh_placed_rows();
+        Ok(())
     }
 
     /// The body of a dropped prop (its pose comes from the prop step), for drawing it.

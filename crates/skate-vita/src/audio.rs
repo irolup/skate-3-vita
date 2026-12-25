@@ -299,6 +299,8 @@ impl Cues {
 }
 
 /// The Audio setting: the retail board audio plays instead of the synth's board sounds.
+/// The level of the game's other sounds under the commentator.
+const COMMENTARY_BED: f32 = 0.6;
 static RETAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set once the sound.pak loader has been started (it runs once per launch).
 static LOADER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -319,13 +321,15 @@ pub fn set_retail(on: bool) {
     if on && !LOADER.swap(true, std::sync::atomic::Ordering::Relaxed) {
         let spawned = std::thread::Builder::new()
             .name("sound-host".into())
-            .stack_size(2 * 1024 * 1024)
+            // Used 227 KiB (29 Nov 2026).
+            .stack_size(1024 * 1024)
             .spawn(|| {
                 crate::alloc::tag_thread("audio");
-                // Core 0 at low priority: the main thread leaves most of core 0 idle, and core 2
-                // is the audio render's and the collision window builder's.
-                let _ = vita_platform::vita::pin_current_thread(0);
-                vita_platform::vita::set_current_thread_priority(160);
+                // Cores 0 and 2, at low priority. On core 0 alone the main thread's drawing starved it (16 Dec: 15 steps in
+                // 10 s instead of 600); on core 2 it runs under the window builder (150) and the district streamer (165),
+                // and above the loaders (175 and up).
+                let _ = vita_platform::vita::allow_current_thread_on(&[0, 2]);
+                vita_platform::vita::set_current_thread_priority(168);
                 if let Err(e) = crate::retail_audio::load_and_run() {
                     crate::retail_audio::mark_host_ready();
                     println!("{}: {e}; the procedural sounds play instead", crate::retail_audio::PACK);
@@ -351,6 +355,7 @@ pub fn start(retail_audio: bool) {
 fn start_audio(retail_audio: bool) {
     let mut synth = Synth::default();
     let mut retail: Option<crate::retail_audio::Player> = None;
+    let mut music = Vec::new();
     let ok = vita_platform::vita::start_audio(move |out| {
         let on = RETAIL.load(std::sync::atomic::Ordering::Relaxed);
         if on && retail.is_none() {
@@ -374,10 +379,19 @@ fn start_audio(retail_audio: bool) {
         };
         synth.fill(out);
         if let (true, Some(player)) = (playing, &mut retail) {
+            // A cutscene's own audio plays: the ambience goes down; under the commentator a little (NOT RETAIL: the amount).
+            let bed = if crate::speech_play::scene_audio() { 0.15 } else if crate::speech_play::commentary() { COMMENTARY_BED } else { 1.0 };
             for (o, x) in out.iter_mut().zip(player.fill(AUDIO_FRAMES)) {
-                *o = (f32::from(*o) + x * volume * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                *o = (f32::from(*o) + x * volume * bed * 32767.0).clamp(-32768.0, 32767.0) as i16;
             }
         }
+        let music_level = if crate::speech_play::scene_audio() { 0.0 } else if crate::speech_play::commentary() { COMMENTARY_BED } else { 1.0 };
+        crate::soundtrack::mix(out, volume * music_level, &mut music);
+        // A win's outro is heard alone (the sources above still advance).
+        if crate::speech_play::scene_alone() {
+            out.fill(0);
+        }
+        crate::speech_play::mix(out, volume);
     });
     println!("audio: {}", if ok { "48 kHz stereo on core 2" } else { "unavailable" });
     if ok {

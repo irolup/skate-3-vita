@@ -29,7 +29,40 @@ pub struct Frame {
     pub tick: u64,
 }
 
+/// A bone of a kept frame: its rotation and place (model space; the rigs' bones do not scale).
+type PackedBone = ([i16; 4], [f32; 3]);
+
+/// Most frames kept past the ring for the challenge highlights: 40 s at every second tick, under 1 MB.
+const KEPT_MAX: usize = 1200;
+
+/// A frame of a highlight's window that left the ring (retail's protected replay ranges).
+struct Kept {
+    frame: Frame,
+    bones: Box<[PackedBone]>,
+}
+
+impl Kept {
+    fn new(frame: Frame, bones: &[Mat4]) -> Self {
+        let pack = |m: &Mat4| {
+            let (_, q, t) = m.to_scale_rotation_translation();
+            (q.normalize().to_array().map(|v| (v * 32767.0) as i16), t.to_array())
+        };
+        Self { frame, bones: bones.iter().map(pack).collect() }
+    }
+
+    fn fill(&self, to: &mut Snapshot) {
+        (to.root, to.camera, to.fov) = (self.frame.root, self.frame.camera, self.frame.fov);
+        to.bones.clear();
+        to.bones.extend(self.bones.iter().map(|(q, t)| {
+            Mat4::from_rotation_translation(glam::Quat::from_array(q.map(|v| f32::from(v) / 32767.0)).normalize(), glam::Vec3::from_array(*t))
+        }));
+    }
+}
+
 pub struct Recorder {
+    /// The highlights' windows (ticks) and their frames older than the ring, oldest first.
+    windows: Vec<(u64, u64)>,
+    kept: Vec<Kept>,
     frames: Vec<Frame>,
     bones: Vec<Mat4>,
     nbones: usize,
@@ -44,7 +77,7 @@ pub static RECORDER: Mutex<Recorder> = Mutex::new(Recorder::new());
 
 impl Recorder {
     pub const fn new() -> Self {
-        Self { frames: Vec::new(), bones: Vec::new(), nbones: 0, head: 0, len: 0, period: 1.0 / 60.0 }
+        Self { windows: Vec::new(), kept: Vec::new(), frames: Vec::new(), bones: Vec::new(), nbones: 0, head: 0, len: 0, period: 1.0 / 60.0 }
     }
 
     pub fn len(&self) -> usize {
@@ -78,6 +111,64 @@ impl Recorder {
         self.head = 0;
         self.len = 0;
         self.frames.clear();
+        (self.windows, self.kept) = (Vec::new(), Vec::new());
+    }
+
+    /// The challenge highlights' windows (ticks): their frames outlive the ring until the windows go.
+    pub fn protect(&mut self, windows: Vec<(u64, u64)>) {
+        if windows == self.windows {
+            return;
+        }
+        self.windows = windows;
+        if self.windows.is_empty() {
+            self.kept = Vec::new();
+        } else {
+            let windows = &self.windows;
+            self.kept.retain(|k| windows.iter().any(|(a, b)| (*a..=*b).contains(&k.frame.tick)));
+        }
+    }
+
+    /// The oldest frame is about to go: every second one in a window is kept.
+    fn keep(&mut self, slot: usize) {
+        let frame = self.frames[slot];
+        if frame.tick % 2 == 0 && self.kept.len() < KEPT_MAX && self.windows.iter().any(|(a, b)| (*a..=*b).contains(&frame.tick)) {
+            self.kept.push(Kept::new(frame, &self.bones[slot * self.nbones..(slot + 1) * self.nbones]));
+        }
+    }
+
+    /// The frame at or before session time `seconds` (the ring's or a kept one), for its sound and camera.
+    pub fn frame_at(&self, seconds: f64) -> Frame {
+        let tick = seconds / f64::from(self.period.max(1e-6));
+        if self.kept.is_empty() || tick >= self.frame(0).tick as f64 {
+            return *self.frame(self.position_at(seconds) as usize);
+        }
+        self.kept[self.kept.partition_point(|k| k.frame.tick as f64 <= tick).saturating_sub(1)].frame
+    }
+
+    /// The frames to draw at session time `seconds` and their blend, from the ring or the kept windows, with the world
+    /// replay's time there (None: across a cut, or no world). The recorder holds at least one frame.
+    pub fn view_at(&self, seconds: f64, a: &mut Snapshot, b: &mut Snapshot) -> (f32, Option<f64>) {
+        let tick = seconds / f64::from(self.period.max(1e-6));
+        let first = self.frame(0).tick;
+        if self.kept.is_empty() || tick >= first as f64 {
+            let pos = self.position_at(seconds);
+            return (self.pair(pos, a, b), self.world_time(pos));
+        }
+        let i = self.kept.partition_point(|k| k.frame.tick as f64 <= tick).saturating_sub(1);
+        self.kept[i].fill(a);
+        let (from, next) = (self.kept[i].frame, self.kept.get(i + 1).map(|k| k.frame));
+        // The next kept frame, or the ring's first after the last one.
+        let to = next.unwrap_or(*self.frame(0));
+        if (to.tick - from.tick) > 4 || to.cuts != from.cuts {
+            b.clone_from(a);
+            return (1.0, Some(from.tick as f64 * f64::from(self.period)));
+        }
+        match self.kept.get(i + 1) {
+            Some(k) => k.fill(b),
+            None => self.fill(0, b),
+        }
+        let alpha = ((tick - from.tick as f64) / (to.tick - from.tick).max(1) as f64).clamp(0.0, 1.0);
+        (alpha as f32, Some(seconds))
     }
 
     /// The memory for `nbones` bones, for good: 10.5 MB in two blocks. Asked for at a world's first tick they stood in
@@ -103,6 +194,12 @@ impl Recorder {
             self.len = 0;
         }
         self.period = period;
+        // A paused world (a presentation's PauseSim: the intro NIS, the photo NIS) does not tick: its frame is the
+        // last one again. Kept once, so a frame stays one tick and a session tick finds its frame (the photo NIS read
+        // an earlier moment by one frame per paused tick, and a full ring lost its old frames to the copies).
+        if self.newest().is_some_and(|f| f.tick == tick && tick != u64::MAX) {
+            return;
+        }
         let riding = self.newest().map(|f| f.riding).unwrap_or_default();
         let frame = Frame { root: current.root, camera: current.camera, fov: current.fov, cuts, riding, tick };
         let slot = if self.len < CAPACITY {
@@ -111,6 +208,9 @@ impl Recorder {
             slot
         } else {
             let slot = self.head;
+            if !self.windows.is_empty() {
+                self.keep(slot);
+            }
             self.head = (self.head + 1) % CAPACITY;
             slot
         };
@@ -148,6 +248,27 @@ impl Recorder {
         to.fov = f.fov;
         to.bones.clear();
         to.bones.extend_from_slice(&self.bones[slot * self.nbones..(slot + 1) * self.nbones]);
+    }
+
+    /// The position (in frames, as [`Self::pair`] takes it) of session time `seconds`: found by the frames' ticks, so a
+    /// tick not recorded does not move the frames after it.
+    pub fn position_at(&self, seconds: f64) -> f32 {
+        let Some(last) = self.len.checked_sub(1) else { return 0.0 };
+        let tick = seconds / f64::from(self.period.max(1e-6));
+        // The first frame whose tick is past `tick` (ticks only grow within a session).
+        let (mut lo, mut hi) = (0usize, self.len);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if (self.frame(mid).tick as f64) <= tick { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 {
+            return 0.0;
+        }
+        let i = (lo - 1).min(last);
+        let j = (i + 1).min(last);
+        let (a, b) = (self.frame(i).tick as f64, self.frame(j).tick as f64);
+        let fraction = if b > a { ((tick - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+        i as f32 + fraction as f32
     }
 
     /// The world replay's time at position `pos` (in ticks): None for a loaded replay or a camera cut between the
@@ -202,7 +323,9 @@ fn saved_speed(b: u8) -> u8 {
 /// Called by the sim thread after each tick.
 pub fn record(session: &Session) {
     if let Some((_, current)) = session.presentation() {
-        RECORDER.lock().unwrap().push(current, session.presentation_cuts(), session.period().as_secs_f32(), session.ticks());
+        let mut recorder = RECORDER.lock().unwrap();
+        recorder.protect(session.highlight_windows());
+        recorder.push(current, session.presentation_cuts(), session.period().as_secs_f32(), session.ticks());
     }
 }
 
@@ -242,6 +365,14 @@ const EDIT_ADVANCED_FREE: usize = 6;
 const EDIT_SPEED: usize = 7;
 const EDIT_SHAKE: usize = 8;
 const EDIT_ENTRIES: usize = 9;
+/// The Create pack's look rows (b410 `8250B218`) and its edit channels (Y cycles them): the label ids come from the screen
+/// (`skate_ui::fe::replay_menu_host::CHANNEL_LABELS`), the effects menu's rows per channel are these.
+const EDIT_BRIGHTNESS: usize = 9;
+const EDIT_CONTRAST: usize = 10;
+const EDIT_SATURATION: usize = 11;
+const EDIT_TINT: usize = 12;
+const CHANNEL_ROWS: [&[usize]; 7] = [&[0, 1, 2, 3, 4, 5, 6], &[7], &[8], &[9], &[10], &[11], &[12]];
+const TINT_CHANNEL: usize = 6;
 /// The Finished menu's items (the retail popup's localization ids).
 pub const FINISH_ITEMS: [&str; 3] = ["ID_REPLAYEDITOR_UPLOAD", "ID_REPLAYEDITOR_BASIC_SAVE_REPLAY", "ID_REPLAYEDITOR_EXIT"];
 
@@ -257,6 +388,62 @@ pub enum Mode {
     Camera(Kind, bool),
 }
 
+/// The Create pack's look of a clip (the editor's raw lane values, `LaneSpec::retail` in upstream): brightness -100..100
+/// in steps of 20, contrast 10..30 in steps of 2 (10 = x1), saturation 0..100 in steps of 10 (0 = x1, 100 doubles it) and
+/// the tint's red, green, blue and alpha 0..250 in steps of 25 (alpha 0 = off). The defaults change nothing.
+/// Ours: one value per clip; upstream's lanes also ramp between keys inside a clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub brightness: i16,
+    pub contrast: u8,
+    pub saturation: u8,
+    pub tint: [u8; 4],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { brightness: 0, contrast: 10, saturation: 0, tint: [0; 4] }
+    }
+}
+
+impl Look {
+    /// The effects menu's rows of the look: 9 brightness, 10 contrast, 11 saturation, 12 tint (the component under `tint`).
+    fn step(&mut self, row: usize, tint: usize, direction: i16) {
+        match row {
+            EDIT_BRIGHTNESS => self.brightness = (self.brightness + 20 * direction).clamp(-100, 100),
+            EDIT_CONTRAST => self.contrast = (i16::from(self.contrast) + 2 * direction).clamp(10, 30) as u8,
+            EDIT_SATURATION => self.saturation = (i16::from(self.saturation) + 10 * direction).clamp(0, 100) as u8,
+            EDIT_TINT => self.tint[tint % 4] = (i16::from(self.tint[tint % 4]) + 25 * direction).clamp(0, 250) as u8,
+            _ => {}
+        }
+    }
+
+    /// The colour matrix for the renderer's grade (the world shaders apply it last; the HUD stays clean), or None when nothing is set: the
+    /// retail look rows as a colour matrix (`skate_core::colour_matrix`, brightness as the add, contrast, saturation
+    /// 1 + v / 100), then the tint blended over it by its alpha, both bands alike.
+    pub fn matrix(&self) -> Option<[[f32; 4]; 3]> {
+        use skate_core::colour_matrix::{build, ColourBand};
+        if *self == Self::default() {
+            return None;
+        }
+        let band = ColourBand {
+            add: [f32::from(self.brightness) * 0.01; 3],
+            contrast: f32::from(self.contrast) * 0.1,
+            saturation: 1.0 + f32::from(self.saturation) * 0.01,
+            ..Default::default()
+        };
+        let mut matrix = build(&band);
+        let alpha = f32::from(self.tint[3]) / 255.0;
+        for (i, row) in matrix.iter_mut().enumerate() {
+            for v in row.iter_mut() {
+                *v *= 1.0 - alpha;
+            }
+            row[3] += alpha * f32::from(self.tint[i]) / 255.0;
+        }
+        Some(matrix)
+    }
+}
+
 /// What one clip (the stretch between two markers) is set to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipFx {
@@ -264,11 +451,13 @@ pub struct ClipFx {
     /// The speed in percent (10..=100, steps of 10) and the shake level (0..=3).
     pub speed: u8,
     pub shake: u8,
+    /// The Create pack's look (no effect without the pack: the rows are not there to set it).
+    pub look: Look,
 }
 
 impl Default for ClipFx {
     fn default() -> Self {
-        Self { camera: ClipCamera::game(), speed: SPEED_MAX, shake: 0 }
+        Self { camera: ClipCamera::game(), speed: SPEED_MAX, shake: 0, look: Look::default() }
     }
 }
 
@@ -310,7 +499,15 @@ pub struct Playback {
     /// The effects menu's live speed and shake (retail `82508930` loads them when the menu opens; Left / Right step only
     /// these): written into the clip by the commit (B, or A leaving a camera edit, `82507438`).
     live: (u8, u8),
+    /// The look's live values (the Create pack's rows), loaded and committed with the speed and shake.
+    live_look: Look,
     pub selection: usize,
+    /// The Create pack's replay screen is in use (the host sets it): Y cycles the edit channels, and the look rows exist.
+    pub channels: bool,
+    /// The edit channel (`GetMode`: 0 camera, 1 speed, 2 shake, 3 brightness, 4 contrast, 5 saturation, 6 tint) and the
+    /// tint component under the cursor (0 red .. 3 alpha).
+    pub channel: usize,
+    pub tint: usize,
     /// The editor panel is hidden (the picture only).
     pub hidden: bool,
     /// The Finished menu (Upload, Save replay, Exit) when open: the highlighted item.
@@ -387,7 +584,11 @@ impl Playback {
             clips,
             edit_clip: 0,
             live: (SPEED_MAX, 0),
+            live_look: Look::default(),
             selection: EDIT_GAME,
+            channels: false,
+            channel: 0,
+            tint: 0,
             hidden: false,
             finish: None,
             photo: false,
@@ -459,8 +660,12 @@ impl Playback {
 
     /// The effects menu's values loaded from the clip it edits (the menu opens).
     fn load_live(&mut self) {
-        let fx = self.edit_fx();
-        self.live = (fx.speed, fx.shake);
+        let (speed, shake, look) = {
+            let fx = self.edit_fx();
+            (fx.speed, fx.shake, fx.look)
+        };
+        self.live = (speed, shake);
+        self.live_look = look;
     }
 
     /// The commit (`82507438`, base game): the live speed and shake into the clip under the playhead, unless a clip
@@ -472,6 +677,59 @@ impl Playback {
         }
         let index = self.edit_clip.min(self.clips.len() - 1);
         (self.clips[index].speed, self.clips[index].shake) = self.live;
+        self.clips[index].look = self.live_look;
+    }
+
+    /// The grade of the look now on screen: the clip's under the playhead, or the live values while its effects menu is
+    /// open (so a change shows at once). None without the Create pack.
+    pub fn look_matrix(&self) -> Option<[[f32; 4]; 3]> {
+        if !self.channels {
+            return None;
+        }
+        match self.mode {
+            Mode::Scrub => None,
+            Mode::Effects => self.live_look.matrix(),
+            Mode::Camera(..) => self.edit_fx().look.matrix(),
+            Mode::Main => self.clips[self.clip_at(self.pos)].look.matrix(),
+        }
+    }
+
+    /// The look the screen's channel values show (the live look in the effects menu, else the clip's).
+    fn shown_look(&self) -> Look {
+        if self.mode == Mode::Effects {
+            self.live_look
+        } else {
+            match self.playing_fx() {
+                Some(fx) => fx.look,
+                None => Look::default(),
+            }
+        }
+    }
+
+    /// The edit channel after Y (retail `82612C28` case 4, the timeline): the next, wrapping; the row follows it.
+    fn cycle_channel(&mut self) {
+        self.channel = (self.channel + 1) % CHANNEL_ROWS.len();
+        let rows = CHANNEL_ROWS[self.channel];
+        if !rows.contains(&self.selection) {
+            self.selection = rows[0];
+        }
+    }
+
+    /// Up / Down (-1 / +1) in the effects menu. Base screen: every row, wrapping. Create pack: the camera channel's rows
+    /// wrap; on the tint channel the component cursor wraps R .. A; the other channels have one row.
+    fn move_row(&mut self, direction: i32) {
+        let wrap = |value: usize, len: usize| (value as i32 + direction).rem_euclid(len as i32) as usize;
+        if !self.channels {
+            self.selection = wrap(self.selection.min(EDIT_ENTRIES - 1), EDIT_ENTRIES);
+            return;
+        }
+        if self.channel == TINT_CHANNEL {
+            self.tint = wrap(self.tint, 4);
+            return;
+        }
+        let rows = CHANNEL_ROWS[self.channel];
+        let at = rows.iter().position(|&r| r == self.selection).unwrap_or(0);
+        self.selection = rows[wrap(at, rows.len())];
     }
 
     /// The encoded length (retail `8250B590`, b472): per clip, its 30 fps frames inside the In and Out points divided
@@ -561,12 +819,40 @@ impl Playback {
             row: self.selection as u32,
             speed: i32::from(if self.editing_clip().is_some() { self.live.0 } else { fx.speed }),
             shake: i32::from(if self.editing_clip().is_some() { self.live.1 } else { fx.shake }),
+            channel: if self.channels { self.channel as u32 } else { 0 },
+            mode_value: self.mode_value(),
+            mode_slider: self.mode_slider(),
+            tint: self.tint as u32,
+            tints: self.shown_look().tint.map(i32::from),
             zoom: self.zoom_text(),
             over: match self.over() {
                 Over::Clip => ScreenOver::Clip,
                 Over::Marker => ScreenOver::Marker,
                 Over::Key => ScreenOver::Key,
             },
+        }
+    }
+
+    /// `GetModeValue` (825AE070): the raw brightness / contrast / saturation on channels 3 / 4 / 5, else -1.
+    fn mode_value(&self) -> i32 {
+        let look = self.shown_look();
+        match (self.channels, self.channel) {
+            (true, 3) => i32::from(look.brightness),
+            (true, 4) => i32::from(look.contrast),
+            (true, 5) => i32::from(look.saturation),
+            _ => -1,
+        }
+    }
+
+    /// `GetModeSliderValue` (825AE0B8): the slider notch 0..10 (brightness v / 20 + 5, contrast (v - 10) / 2, saturation
+    /// v / 10), else 2.
+    fn mode_slider(&self) -> i32 {
+        let look = self.shown_look();
+        match (self.channels, self.channel) {
+            (true, 3) => i32::from(look.brightness) / 20 + 5,
+            (true, 4) => (i32::from(look.contrast) - 10) / 2,
+            (true, 5) => i32::from(look.saturation) / 10,
+            _ => 2,
         }
     }
 
@@ -771,8 +1057,13 @@ impl Playback {
                             self.edit_clip = self.clip_at(self.pos);
                             self.mode = Mode::Effects;
                             self.load_live();
+                            if self.channels && !CHANNEL_ROWS[self.channel].contains(&self.selection) {
+                                self.selection = CHANNEL_ROWS[self.channel][0];
+                            }
                         }
                     }
+                } else if pressed & xbox::Y != 0 && self.channels {
+                    self.cycle_channel();
                 }
                 // Down places a clip marker at the playhead, up removes the marker (or the camera
                 // key) under it; the clips either side keep their settings (a split copies them,
@@ -830,20 +1121,31 @@ impl Playback {
             }
             Mode::Effects => {
                 if pressed & xbox::DPAD_UP != 0 {
-                    self.selection = (self.selection + EDIT_ENTRIES - 1) % EDIT_ENTRIES;
+                    self.move_row(-1);
                 }
                 if pressed & xbox::DPAD_DOWN != 0 {
-                    self.selection = (self.selection + 1) % EDIT_ENTRIES;
+                    self.move_row(1);
                 }
                 // Left / Right step only the live values (`8250ADF8` / `8250AB28`); B commits them.
                 let step = i16::from(pressed & xbox::DPAD_RIGHT != 0) - i16::from(pressed & xbox::DPAD_LEFT != 0);
+                if self.channels {
+                    self.live_look.step(self.selection, self.tint, step);
+                }
                 let live = &mut self.live;
                 match self.selection {
                     EDIT_SPEED => live.0 = (i16::from(live.0) + step * i16::from(SPEED_STEP)).clamp(i16::from(SPEED_MIN), i16::from(SPEED_MAX)) as u8,
                     EDIT_SHAKE => live.1 = (i16::from(live.1) + step).clamp(0, 3) as u8,
                     _ => {}
                 }
-                if pressed & xbox::A != 0 {
+                // The Create pack's lane rows (speed to tint): A and X create the key (ours: set the clip's value) and go back to
+                // the timeline, B goes back without it (upstream `replay.rs`, the film pack's commits, b461).
+                let lane_row = self.channels && (EDIT_SPEED..=EDIT_TINT).contains(&self.selection);
+                if lane_row && pressed & (xbox::A | xbox::X) != 0 {
+                    self.commit_live();
+                    self.mode = Mode::Main;
+                } else if lane_row && pressed & xbox::B != 0 {
+                    self.mode = Mode::Main;
+                } else if pressed & xbox::A != 0 {
                     match self.selection {
                         EDIT_SPEED => live.0 = if live.0 >= SPEED_MAX { SPEED_MIN } else { live.0 + SPEED_STEP },
                         EDIT_SHAKE => live.1 = (live.1 + 1) % 4,
@@ -853,7 +1155,9 @@ impl Playback {
                         EDIT_FREE => self.start_camera(rec, Kind::Free, false),
                         EDIT_ADVANCED_FOLLOW => self.start_camera(rec, Kind::Follow, true),
                         EDIT_ADVANCED_TRIPOD => self.start_camera(rec, Kind::Tripod, true),
-                        _ => self.start_camera(rec, Kind::Free, true),
+                        EDIT_ADVANCED_FREE => self.start_camera(rec, Kind::Free, true),
+                        // The look rows change with Left / Right only.
+                        _ => {}
                     }
                 } else if pressed & xbox::B != 0 {
                     self.commit_live();
@@ -969,7 +1273,8 @@ impl Playback {
 /// Where replays are saved.
 pub const DIR: &str = "ux0:data/SKATEVITA/replays";
 const MAGIC: &[u8; 4] = b"SKRP";
-const VERSION: u32 = 2;
+/// Version 3 adds each clip's look (the Create pack's rows); version 2 files load with the default look.
+const VERSION: u32 = 3;
 
 /// Where photos are saved.
 pub const PHOTO_DIR: &str = "ux0:data/SKATEVITA/photos";
@@ -1027,6 +1332,9 @@ fn layout_tag() -> u64 {
 fn put_clip(out: &mut Vec<u8>, fx: &ClipFx, shift: f32) {
     let c = &fx.camera;
     out.extend_from_slice(&[c.kind.code(), u8::from(c.advanced), fx.speed, fx.shake]);
+    out.extend_from_slice(&fx.look.brightness.to_le_bytes());
+    out.extend_from_slice(&[fx.look.contrast, fx.look.saturation]);
+    out.extend_from_slice(&fx.look.tint);
     put_f32s(out, c.cam.to_array());
     out.extend_from_slice(&(c.keys.len() as u32).to_le_bytes());
     for (t, cam) in &c.keys {
@@ -1159,11 +1467,12 @@ pub struct Saved {
 }
 
 /// The replay header: (riding size, bones, frames, layout tag, period, world).
-fn header(r: &mut Reader) -> Result<(usize, usize, usize, u64, f32, String), String> {
+fn header(r: &mut Reader) -> Result<(usize, usize, usize, u64, f32, String, u32), String> {
     if r.take(4)? != MAGIC {
         return Err("not a replay".into());
     }
-    if r.u32()? != VERSION {
+    let version = r.u32()?;
+    if !(2..=VERSION).contains(&version) {
         return Err("a replay of another version".into());
     }
     let (riding, bones, frames) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
@@ -1171,7 +1480,7 @@ fn header(r: &mut Reader) -> Result<(usize, usize, usize, u64, f32, String), Str
     let period = r.f32()?;
     let len = r.u32()? as usize;
     let world = String::from_utf8(r.take(len.min(256))?.to_vec()).map_err(|_| "a bad world name")?;
-    Ok((riding, bones, frames, tag, period, world))
+    Ok((riding, bones, frames, tag, period, world, version))
 }
 
 /// The saved replays, newest number first (headers only).
@@ -1187,7 +1496,7 @@ pub fn list() -> Vec<Saved> {
         let mut head = vec![0u8; 512];
         let n = std::io::Read::read(&mut file, &mut head).unwrap_or(0);
         head.truncate(n);
-        if let Ok((_, _, frames, _, period, world)) = header(&mut Reader { data: &head, at: 0 }) {
+        if let Ok((_, _, frames, _, period, world, _)) = header(&mut Reader { data: &head, at: 0 }) {
             out.push(Saved { name, world, seconds: frames as f32 * period });
         }
     }
@@ -1202,7 +1511,7 @@ pub fn load(name: &str) -> Result<(String, Vec<f32>, Vec<ClipFx>), String> {
     let path = format!("{DIR}/{name}");
     let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let mut r = Reader { data: &data, at: 0 };
-    let (riding, nbones, frames, tag, period, world) = header(&mut r)?;
+    let (riding, nbones, frames, tag, period, world, version) = header(&mut r)?;
     if riding != std::mem::size_of::<skate_sim::AudioRiding>() || tag != layout_tag() {
         return Err("a replay saved by another version of the game".into());
     }
@@ -1218,11 +1527,18 @@ pub fn load(name: &str) -> Result<(String, Vec<f32>, Vec<ClipFx>), String> {
     for _ in 0..count {
         let b = r.take(4)?;
         let kind = Kind::from_code(b[0]).ok_or("an unknown camera")?;
+        let look = if version >= 3 {
+            let l = r.take(8)?;
+            let brightness = i16::from_le_bytes([l[0], l[1]]);
+            Look { brightness: brightness.clamp(-100, 100), contrast: l[2].clamp(10, 30), saturation: l[3].min(100), tint: [l[4], l[5], l[6], l[7]].map(|v| v.min(250)) }
+        } else {
+            Look::default()
+        };
         let cam = Cam::from_array(r.f32s()?);
         let keys = (0..r.u32()?.min(1024))
             .map(|_| -> Result<(f32, Cam), String> { Ok((r.f32()?, Cam::from_array(r.f32s()?))) })
             .collect::<Result<Vec<_>, _>>()?;
-        clips.push(ClipFx { camera: ClipCamera { kind, advanced: b[1] != 0, cam, keys }, speed: saved_speed(b[2]), shake: b[3].min(3) });
+        clips.push(ClipFx { camera: ClipCamera { kind, advanced: b[1] != 0, cam, keys }, speed: saved_speed(b[2]), shake: b[3].min(3), look });
     }
     let mut rec = RECORDER.lock().unwrap();
     rec.reset(nbones, period);
@@ -1252,6 +1568,60 @@ mod tests {
     fn snap(bones: usize, x: f32) -> Snapshot {
         let t = Transform { translation: Vec3::new(x, 0.0, 0.0), rotation: Quat::IDENTITY, scale: Vec3::ONE };
         Snapshot { root: t, bones: vec![Mat4::from_translation(Vec3::splat(x)); bones], camera: t, fov: 1.0 }
+    }
+
+    /// A paused world's loops record no copies, and a session time finds its tick's frame past a gap (the photo NIS
+    /// showed an earlier moment by one frame per paused tick).
+    #[test]
+    fn paused_ticks_are_kept_once_and_times_find_their_tick() {
+        let mut r = Recorder::new();
+        for i in 100..200u64 {
+            r.push(&snap(1, i as f32), 0, 1.0 / 60.0, i);
+            // The intro NIS: the world paused, the loop goes on.
+            if i == 120 {
+                for _ in 0..50 {
+                    r.push(&snap(1, i as f32), 0, 1.0 / 60.0, i);
+                }
+            }
+        }
+        assert_eq!(r.len(), 100);
+        let pos = r.position_at(150.5 / 60.0);
+        assert!((pos - 50.5).abs() < 1e-3, "{pos}");
+        let mut a = snap(1, 0.0);
+        let mut b = snap(1, 0.0);
+        r.pair(pos, &mut a, &mut b);
+        assert_eq!(a.root.translation.x, 150.0);
+        // Ticks not recorded (a gap of 10): the frames after it keep their own times.
+        let mut g = Recorder::new();
+        for i in (0..20u64).chain(30..40) {
+            g.push(&snap(1, i as f32), 0, 1.0 / 60.0, i);
+        }
+        assert!((g.position_at(35.0 / 60.0) - 25.0).abs() < 1e-3);
+        assert_eq!(g.position_at(0.0), 0.0);
+    }
+
+    /// A highlight's window outlives the ring, and plays from the kept frames (every second tick, blended between).
+    #[test]
+    fn a_highlights_window_plays_after_the_ring_dropped_it() {
+        let mut r = Recorder::new();
+        r.protect(vec![(200, 300)]);
+        let last = CAPACITY as u64 + 1000;
+        for i in 0..last {
+            r.push(&snap(2, i as f32), 0, 1.0 / 60.0, i);
+        }
+        assert_eq!(r.kept.len(), 51);
+        let (mut a, mut b) = (snap(2, 0.0), snap(2, 0.0));
+        for tick in [200.0, 241.5, 298.0] {
+            let (alpha, _) = r.view_at(tick / 60.0, &mut a, &mut b);
+            let x = |f: &dyn Fn(&Snapshot) -> f32| f(&a) + (f(&b) - f(&a)) * alpha;
+            assert!((x(&|s| s.root.translation.x) - tick as f32).abs() < 0.05, "{tick}");
+            assert!((x(&|s| s.bones[1].w_axis.x) - tick as f32).abs() < 0.05, "{tick}");
+        }
+        // Later times still come from the ring; without windows nothing is kept.
+        let (alpha, _) = r.view_at((last - 10) as f64 / 60.0, &mut a, &mut b);
+        assert!((a.root.translation.x + alpha - (last - 10) as f32).abs() < 0.05);
+        r.protect(Vec::new());
+        assert!(r.kept.is_empty());
     }
 
     /// LB with both sticks pushing the In and Out points together: they stop OVER apart, never cross (the device
@@ -1315,6 +1685,68 @@ mod tests {
         assert_eq!(pb.encoded_seconds(&r), 15);
         // Saved replays from before keep a sensible speed.
         assert_eq!([1, 2, 3, 5, 0, 40, 47, 200].map(saved_speed), [30, 50, 100, 100, 100, 40, 50, 100]);
+    }
+
+    /// The Create pack's channels: Y cycles them in the timeline, the effects menu stays on the channel's rows, Left / Right step
+    /// the look live, B commits; the default look changes nothing and a set one is a colour matrix.
+    #[test]
+    fn create_pack_channels_edit_the_look() {
+        use vita_platform::controls::xbox;
+        let mut r = Recorder::new();
+        for i in 0..601 {
+            r.push(&snap(1, i as f32), 0, 1.0 / 60.0, i as u64);
+        }
+        let mut pb = Playback::with(0.0, 600.0, Vec::new(), vec![ClipFx::default()]);
+        pb.mode = Mode::Main;
+        pb.paused = true;
+        let press = |pb: &mut Playback, button: u16| {
+            pb.update(&r, 1.0 / 60.0, &Controls { held: button, pressed: button, lt: false, rt: false, left: [0.0; 2], right: [0.0; 2] });
+        };
+        // Without the pack Y does nothing and the look has no grade.
+        press(&mut pb, xbox::Y);
+        assert_eq!(pb.channel, 0);
+        pb.channels = true;
+        assert_eq!(pb.look_matrix(), None);
+        // Y x3: brightness; A opens the effects menu on its row; Right x2 = +40 live, the clip keeps 0 until B.
+        for _ in 0..3 {
+            press(&mut pb, xbox::Y);
+        }
+        assert_eq!(pb.channel, 3);
+        press(&mut pb, xbox::A);
+        assert_eq!((pb.mode, pb.selection), (Mode::Effects, EDIT_BRIGHTNESS));
+        press(&mut pb, xbox::DPAD_RIGHT);
+        press(&mut pb, xbox::DPAD_RIGHT);
+        assert_eq!((pb.live_look.brightness, pb.clips[0].look.brightness), (40, 0));
+        assert_eq!(pb.mode_value(), 40);
+        assert_eq!(pb.mode_slider(), 7);
+        assert!(pb.look_matrix().is_some(), "the live look shows at once");
+        // Up / Down stay on the one row; B goes back without the key, X creates it.
+        press(&mut pb, xbox::DPAD_DOWN);
+        assert_eq!((pb.mode, pb.selection), (Mode::Effects, EDIT_BRIGHTNESS));
+        press(&mut pb, xbox::B);
+        assert_eq!((pb.mode, pb.clips[0].look.brightness), (Mode::Main, 0));
+        press(&mut pb, xbox::A);
+        press(&mut pb, xbox::DPAD_RIGHT);
+        press(&mut pb, xbox::DPAD_RIGHT);
+        press(&mut pb, xbox::X);
+        assert_eq!((pb.mode, pb.clips[0].look.brightness), (Mode::Main, 40));
+        // The tint channel: Down moves the component cursor (R -> G), Right steps it by 25; alpha 250 shows the tint.
+        for _ in 0..3 {
+            press(&mut pb, xbox::Y);
+        }
+        assert_eq!(pb.channel, 6);
+        press(&mut pb, xbox::A);
+        press(&mut pb, xbox::DPAD_DOWN);
+        press(&mut pb, xbox::DPAD_RIGHT);
+        assert_eq!((pb.tint, pb.live_look.tint), (1, [0, 25, 0, 0]));
+        pb.live_look = Look { tint: [250, 0, 0, 250], ..Look::default() };
+        let m = pb.live_look.matrix().unwrap();
+        assert!((m[0][3] - 250.0 / 255.0 * 250.0 / 255.0).abs() < 1e-4 && m[1][3].abs() < 1e-4 && m[0][0] < 0.05, "{m:?}");
+        // Saved with the replay and loaded again; the neutral look is no grade.
+        assert_eq!(Look::default().matrix(), None);
+        let mut out = Vec::new();
+        put_clip(&mut out, &ClipFx { look: Look { brightness: -60, contrast: 18, saturation: 50, tint: [25, 50, 75, 100] }, ..ClipFx::default() }, 0.0);
+        assert_eq!(&out[4..12], &[(-60i16).to_le_bytes()[0], (-60i16).to_le_bytes()[1], 18, 50, 25, 50, 75, 100]);
     }
 
     #[test]

@@ -17,13 +17,14 @@ pub mod shelf;
 /// resampler; crate `skate-audio-fma`, doc 11 "Hardware FMA dispatch"). [`init_fma`] picks the
 /// copy once (FMA when the CPU has it; `SKATE_AUDIO_FMA=0` forces the plain copy) and says what it
 /// picked; call it at audio start, before rendering. Both copies give the same output bits.
+pub use skate_audio_fma::mix;
 pub use skate_audio_fma::{Choice as FmaChoice, Path as FmaPath, active as fma_path, force as force_fma, init as init_fma};
 
 /// 1/32767 as the retail cell holds it (0x822F8898): converts 15-bit levels to linear gain.
 pub const INV_32767: f32 = 0.000_030_518_509;
 
 /// `i % len` for ring-buffer indices, without the integer division in the common cases (`i` below
-/// `2·len`, as every caller's index is): the same value for every `i` and `len > 0` (optimisation
+/// `2·len`, as every caller's index is): the same value for every `i` and `len > 0` (optimization
 /// pass 2026-10-03; test `wrap_is_the_remainder`).
 #[inline]
 pub fn wrap(i: usize, len: usize) -> usize {

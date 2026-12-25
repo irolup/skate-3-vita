@@ -40,6 +40,8 @@ pub mod row {
     pub const JUDO_KICKS: usize = 43;
     pub const SPREAD_EAGLE_TIME: usize = 44;
     pub const VEHICLES_HIT: usize = 28;
+    /// Distinct dynamic props hit in bails (record +0x458, b599).
+    pub const OBJECTS_HIT: usize = 35;
     pub const BAIL_DISTANCE: usize = 29;
     pub const DISLOCATIONS: usize = 30;
     pub const SPRAINS: usize = 31;
@@ -61,9 +63,9 @@ pub mod row {
 pub enum Kind {
     /// Seconds as `hh:mm:ss.ff` with leading zero fields left out, then " s".
     Time,
-    /// Metres, cut to whole metres, through the 1-decimal distance template.
+    /// Meters, cut to whole meters, through the 1-decimal distance template.
     DistanceWhole,
-    /// Metres through the 1-decimal distance template.
+    /// Meters through the 1-decimal distance template.
     Distance,
     /// Row 17: the successes (row 16) over the attempts (this row), whole percent.
     Percent,
@@ -115,6 +117,16 @@ impl CareerStats {
         }
     }
 
+    /// The session's totals taken over. The money rows (62, 63) stay: the career and the shop count them, not the session.
+    pub fn take_session(&mut self, session: &CareerStats) {
+        let money = [62, 63].map(|i| (i, self.value(i)));
+        self.values.clone_from(&session.values);
+        self.values.resize(self.values.len().max(ROWS), 0.0);
+        for (i, v) in money {
+            self.values[i] = v;
+        }
+    }
+
     pub fn value(&self, index: usize) -> f32 {
         self.values.get(index).copied().unwrap_or(0.0)
     }
@@ -153,6 +165,8 @@ pub struct BailRecord {
     /// Distinct peds / vehicles the body touched (the scorers 0x82DAF948 / 0x82DAFBC0 refuse a 9th).
     pub peds: Vec<u64>,
     pub vehicles: Vec<u64>,
+    /// Distinct dynamic props (DMOs) in the body's active DMO slots, max 8 (the DMO scorer 0x82DAFFA0, record +0x458).
+    pub objects: Vec<u32>,
     /// Finished airs (no bone touching), s; an air still open at bail end is not added (0x82DAEBC0).
     pub air_seconds: f32,
     air_open: f32,
@@ -160,14 +174,50 @@ pub struct BailRecord {
     pub air_distance: f32,
     air_open_distance: f32,
     air_apex: Option<f32>,
-    /// The skeleton centre of mass's path on ground ticks (|velocity| x time), m.
+    /// The skeleton center of mass's path on ground ticks (|velocity| x time), m.
     pub ground_distance: f32,
     /// The bones' injury levels (0x82DAE9A8 / 0x82DAF1D8), when the tuning is loaded.
     pub injuries: crate::hall_of_meat::Injuries,
     pub rotation: crate::hall_of_meat::Rotation,
     pub poses: crate::hall_of_meat::Poses,
+    /// Points of the new distinct peds / vehicles / props (the scorers' +0x7C sums; a refused 9th adds none).
+    pub hit_points: u32,
+    /// The same, one entry per hit in order (the Hall of Meat popup's bonus rows): peds, vehicles, props.
+    pub ped_points: Vec<u32>,
+    pub vehicle_points: Vec<u32>,
+    pub object_points: Vec<u32>,
     /// New entity hits while the pose is the judo kick (M+0x878).
     pub judo_kicks: u32,
+    /// Each finished air's (time s, fall m): the score applies its graphs per air (0x82DAECB8 / 0x82DAEBC0).
+    pub airs: Vec<(f32, f32)>,
+    /// |body velocity| on the bail's first tick (M+0x180, latched by 0x82DAD2C0).
+    pub start_speed: Option<f32>,
+    /// The most rotation the bail reached (M+0x820), degrees.
+    pub max_rotation: f32,
+    /// The response strength summed over push-off ticks (M+0x82C), per 1/60 s tick.
+    pub push_off_strength: f32,
+}
+
+/// The running bail as the Hall of Meat popup shows it: the total, each panel's value and points, and the points of
+/// every ped, vehicle and prop hit so far.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HomPopup {
+    pub total: u32,
+    /// The bail's start speed, m/s.
+    pub speed: f32,
+    pub speed_score: u32,
+    pub drop_metres: f32,
+    pub drop_score: u32,
+    pub air_seconds: f32,
+    pub air_score: u32,
+    pub bail_seconds: f32,
+    pub bail_score: u32,
+    pub rotation_score: u32,
+    /// The body tweak (pose) points so far.
+    pub tweak_score: u32,
+    pub peds: Vec<u32>,
+    pub vehicles: Vec<u32>,
+    pub objects: Vec<u32>,
 }
 
 /// One tick of the bail for [`BailRecord::tick`].
@@ -179,7 +229,7 @@ pub struct BailTick<'a> {
     pub frozen: bool,
     pub response_strength: f32,
     pub airborne: bool,
-    /// The skeleton centre of mass height and speed (retail `[skater+0x24]`, the system reckoning).
+    /// The skeleton center of mass height and speed (retail `[skater+0x24]`, the system reckoning).
     pub centre: (f32, f32),
     /// The hips (physical part 23) rows 0..2 (retail `[skater+0x14]` +0x30 / +0x50 / +0x60).
     pub hips: [[f32; 4]; 3],
@@ -192,9 +242,11 @@ impl BailRecord {
     pub const ENTITY_CAP: usize = 8;
     pub const TICK_RATE: f32 = 60.0;
 
-    pub fn tick(&mut self, t: &BailTick, peds: impl IntoIterator<Item = u64>, vehicles: impl IntoIterator<Item = u64>) {
+    /// `peds` / `vehicles` are this tick's contacts as (entity id, its points).
+    pub fn tick(&mut self, t: &BailTick, peds: impl IntoIterator<Item = (u64, u32)>, vehicles: impl IntoIterator<Item = (u64, u32)>) {
         let (dt, counting) = (t.dt, !t.frozen);
         let (height, speed) = t.centre;
+        self.start_speed.get_or_insert(speed);
         let new_air = t.airborne && self.air_apex.is_none();
         if new_air {
             self.poses.air_start();
@@ -210,6 +262,9 @@ impl BailRecord {
                 self.poses.air_tick(table, t.stick, self.rotation.total, t.frozen, t.dt);
             }
         } else {
+            if self.air_apex.is_some() {
+                self.airs.push((self.air_open, self.air_open_distance));
+            }
             self.air_seconds += std::mem::take(&mut self.air_open);
             self.air_distance += std::mem::take(&mut self.air_open_distance);
             self.air_apex = None;
@@ -218,17 +273,22 @@ impl BailRecord {
             }
         }
         self.rotation.tick(&t.hips, counting && !t.over);
+        self.max_rotation = self.max_rotation.max(self.rotation.total);
         if counting && !t.over {
             self.active_seconds += dt;
         }
         if t.response_strength > 0.0 {
             self.push_off_ticks += dt * Self::TICK_RATE;
+            self.push_off_strength += t.response_strength * dt * Self::TICK_RATE;
         }
         let mut new_hits = 0;
-        for (list, ids) in [(&mut self.peds, peds.into_iter().collect::<Vec<_>>()), (&mut self.vehicles, vehicles.into_iter().collect())] {
-            for id in ids {
+        for (list, shown, ids) in [(&mut self.peds, &mut self.ped_points, peds.into_iter().collect::<Vec<_>>()),
+                                   (&mut self.vehicles, &mut self.vehicle_points, vehicles.into_iter().collect())] {
+            for (id, points) in ids {
                 if list.len() < Self::ENTITY_CAP && !list.contains(&id) {
                     list.push(id);
+                    self.hit_points += points;
+                    shown.push(points);
                     new_hits += 1;
                 }
             }
@@ -238,8 +298,79 @@ impl BailRecord {
         }
     }
 
+    /// The tick's active DMO slots as (prop id, points). Every new prop counts (row 35), only ones worth points add a
+    /// judo kick (the DMO scorer 0x82DAFFA0 counts "connected" hits only when 0x82DAFE38 gives points, b597).
+    pub fn hit_objects(&mut self, slots: impl IntoIterator<Item = (u32, u32)>) {
+        for (id, points) in slots {
+            if self.objects.len() < Self::ENTITY_CAP && !self.objects.contains(&id) {
+                self.objects.push(id);
+                self.hit_points += points;
+                self.object_points.push(points);
+                if points > 0 && self.poses.judo() {
+                    self.judo_kicks += 1;
+                }
+            }
+        }
+    }
+
+    /// What the ObjectiveHOM getters read of this bail once it closed.
+    pub fn summary(&self) -> crate::hall_of_meat::BailSummary {
+        crate::hall_of_meat::BailSummary { duration: self.active_seconds, peds: self.peds.len() as u32,
+            vehicles: self.vehicles.len() as u32, objects: self.objects.len() as u32, levels: self.injuries.level }
+    }
+
+    /// The Hall of Meat score at bail close (0x82DADC48 = damage 0x82DAD448 + bonus 0x82DADA30, b880 §1.3 / §1.4).
+    /// Each graph caps itself; parts truncate to integers, the body tweak graphs summed as floats first. The open
+    /// air counts too. NOT RETAIL YET: the alternate rotation graph (skater mode 2 / 7, M+0x8B5).
+    pub fn score(&self, tuning: Option<&crate::hall_of_meat::Tuning>, scoring: &crate::hall_of_meat::HomScoring) -> crate::hall_of_meat::BailScore {
+        use crate::hall_of_meat::graph as k;
+        let g = |slot: usize, x: f32| scoring.graphs[slot].eval(x);
+        let damage = tuning.map_or(0, |t| {
+            t.bones.iter().zip(self.injuries.level).filter_map(|(b, l)| usize::try_from(l).ok().and_then(|l| b.levels.get(l)))
+                .map(|(points, _)| *points).sum()
+        });
+        let rolls = |pose: usize| ((self.poses.rotation[pose] + 90.0) / 360.0).floor().max(0.0);
+        let body = (g(k::JUDO_KICKS, self.judo_kicks as f32) + g(k::SWAN_DIVE, self.poses.time[1]) + g(k::BARREL, rolls(3))
+            + g(k::CANNONBALL, rolls(0))) as u32 + self.poses.points;
+        let rotation = g(k::ROTATION, self.max_rotation) as u32;
+        let start_speed = g(k::START_SPEED, self.start_speed.unwrap_or(0.0)) as u32;
+        let open = self.air_apex.map(|_| (self.air_open, self.air_open_distance));
+        let air = self.airs.iter().copied().chain(open).map(|(time, fall)| g(k::AIR_TIME, time) as u32 + g(k::AIR_FALL, fall) as u32).sum();
+        let time = g(k::TIME_IN_BAIL, self.active_seconds) as u32;
+        let push_off = g(k::PUSH_OFF, self.push_off_strength) as u32;
+        let hits = self.hit_points;
+        let total = damage + body + rotation + start_speed + air + time + push_off + hits;
+        crate::hall_of_meat::BailScore { total, damage, body, rotation, start_speed, air, time, push_off, hits }
+    }
+
+    /// What the `homscoring` HUD reads while the bail runs (retail 82774828 copies the bail record's parts).
+    pub fn popup(&self, tuning: Option<&crate::hall_of_meat::Tuning>, scoring: &crate::hall_of_meat::HomScoring) -> HomPopup {
+        use crate::hall_of_meat::graph as k;
+        let g = |slot: usize, x: f32| scoring.graphs[slot].eval(x);
+        let s = self.score(tuning, scoring);
+        let open = self.air_apex.map(|_| (self.air_open, self.air_open_distance));
+        // The air score is split into the movie's two rows: the fall graph is "drop", the time graph "air".
+        let drop = self.airs.iter().copied().chain(open).map(|(_, fall)| g(k::AIR_FALL, fall) as u32).sum::<u32>();
+        HomPopup {
+            total: s.total,
+            speed: self.start_speed.unwrap_or(0.0),
+            speed_score: s.start_speed,
+            drop_metres: self.air_distance + self.air_open_distance,
+            drop_score: drop,
+            air_seconds: self.air_seconds + self.air_open,
+            air_score: s.air - drop,
+            bail_seconds: self.active_seconds,
+            bail_score: s.time,
+            rotation_score: s.rotation,
+            tweak_score: s.body,
+            peds: self.ped_points.clone(),
+            vehicles: self.vehicle_points.clone(),
+            objects: self.object_points.clone(),
+        }
+    }
+
     /// The rows 0x8250F820 adds at bail end; the injury counts come from 0x82510990.
-    pub fn rows(&self) -> [(usize, f32); 20] {
+    pub fn rows(&self) -> [(usize, f32); 21] {
         // Rolls: floor((degrees rotated in the pose + 90) / 360); barrel = pose 3, cannonball = pose 0 (0x8250F820).
         let rolls = |pose: usize| ((self.poses.rotation[pose] + 90.0) / 360.0).floor().max(0.0);
         let c = self.injuries.counts();
@@ -255,6 +386,7 @@ impl BailRecord {
             (row::PUSH_OFFS, self.push_off_ticks.round()),
             (row::PEDS_HIT, self.peds.len() as f32),
             (row::VEHICLES_HIT, self.vehicles.len() as f32),
+            (row::OBJECTS_HIT, self.objects.len() as f32),
             // Row 36: the time in bail less the air time (0x8250F820).
             (row::BAIL_GROUND_TIME, (self.active_seconds - self.air_seconds).max(0.0)),
             (row::BAIL_AIR_TIME, self.air_seconds),
@@ -330,7 +462,17 @@ pub fn clock(seconds: f32) -> String {
     out
 }
 
-/// What a row shows: the localised pieces the caller passes in (units setting, unit words, number grouping and the
+/// The `distance` text type (0x824FE848): one decimal and the meter word, or under imperial units the value times 3.0
+/// (retail's factor) and the feet word.
+pub fn distance_text(metres: f64, imperial: bool, float: &dyn Fn(f64, usize) -> String, metres_word: &str, feet_word: &str) -> String {
+    if imperial {
+        format!("{} {}", float(metres * 3.0, 1), feet_word)
+    } else {
+        format!("{} {}", float(metres, 1), metres_word)
+    }
+}
+
+/// What a row shows: the localized pieces the caller passes in (units setting, unit words, number grouping and the
 /// ped type names).
 pub struct Format<'a> {
     /// Game Settings > Units: imperial (the distance handler 0x824FE848 multiplies by 3.0 and shows feet).
@@ -349,13 +491,7 @@ pub struct Format<'a> {
 impl CareerStats {
     pub fn format(&self, index: usize, f: &Format) -> String {
         let v = self.value(index);
-        let distance = |metres: f64| {
-            if f.imperial {
-                format!("{} {}", (f.float)(metres * 3.0, 1), f.feet)
-            } else {
-                format!("{} {}", (f.float)(metres, 1), f.metres)
-            }
-        };
+        let distance = |metres: f64| distance_text(metres, f.imperial, f.float, f.metres, f.feet);
         match kind(index) {
             Kind::Time if v <= 0.0 => format!("#0 {}", f.seconds),
             Kind::Time => format!("{} {}", clock(v), f.seconds),
@@ -466,6 +602,63 @@ mod tests {
         BailTick { dt, over, frozen: false, response_strength, airborne, centre: (height, 3.0), hips, stick: [0.0; 2], poses: None }
     }
 
+    /// Every graph y = 1000 x on 0..7, so each part reads back its input.
+    fn linear() -> crate::hall_of_meat::HomScoring {
+        let g = crate::hall_of_meat::Graph { xs: std::array::from_fn(|i| i as f32), ys: std::array::from_fn(|i| i as f32 * 1000.0) };
+        crate::hall_of_meat::HomScoring { graphs: [g; 12], ..Default::default() }
+    }
+
+    #[test]
+    fn the_bail_score_is_damage_plus_the_graphed_bonus_parts() {
+        let mut b = BailRecord { judo_kicks: 2, max_rotation: 3.0, start_speed: Some(2.0), active_seconds: 4.0,
+            push_off_strength: 0.5, airs: vec![(1.0, 2.0)], ..Default::default() };
+        b.poses.time[1] = 1.5;
+        b.poses.points = 500;
+        let s = b.score(None, &linear());
+        assert_eq!((s.body, s.rotation, s.start_speed, s.air, s.time, s.push_off), (4000, 3000, 2000, 3000, 4000, 500),
+            "body = judo 2000 + swan dive 1500 + 500 pose points");
+        assert_eq!(s.total, 16500);
+    }
+
+    #[test]
+    fn an_air_still_open_at_close_scores_and_each_air_is_graphed_on_its_own() {
+        let mut b = BailRecord::default();
+        b.tick(&tick(1.0, false, 0.0, true, 2.0), [], []);
+        b.tick(&tick(1.0, false, 0.0, true, 1.0), [], []);
+        b.tick(&tick(0.5, false, 0.0, false, 0.0), [], []);
+        assert_eq!(b.airs, vec![(2.0, 1.0)], "a finished air keeps its own time and fall");
+        b.tick(&tick(1.0, false, 0.0, true, 3.0), [], []);
+        let s = b.score(None, &linear());
+        assert_eq!(s.air, 2000 + 1000 + 1000, "the open air (1 s, no fall yet) counts at close");
+        assert_eq!(s.start_speed, 3000, "the speed of the first tick");
+    }
+
+    /// 0x82DAFAB0: a type in the pairs takes its points, any other (also -1) the default; each new distinct entity under
+    /// the cap of 8 adds its points once, and they join the total.
+    #[test]
+    fn new_ped_and_vehicle_hits_add_their_entity_points_to_the_score() {
+        let points = crate::hall_of_meat::EntityPoints { pairs: vec![(11, 500)], default: 1000 };
+        assert_eq!((points.points(11), points.points(0), points.points(crate::hall_of_meat::NO_ENTITY_TYPE)), (500, 1000, 1000));
+        let mut b = BailRecord::default();
+        let t = tick(1.0 / 60.0, false, 0.0, false, 0.0);
+        b.tick(&t, [(1, 500), (1, 500), (2, 1000)], [(9, 1000)]);
+        b.tick(&t, [(2, 1000)], []);
+        for id in 10..20 {
+            b.tick(&t, [], [(id, 1000)]);
+        }
+        assert_eq!(b.hit_points, 500 + 1000 + 8 * 1000, "repeats add nothing; the 9th vehicle is refused");
+        b.hit_objects([(4, 1500), (4, 1500), (5, 0)]);
+        assert_eq!(b.hit_points, 500 + 1000 + 8 * 1000 + 1500, "a new prop adds its points once");
+        let table = crate::hall_of_meat::HomScoring {
+            props: crate::hall_of_meat::EntityPoints { pairs: vec![(0, 0), (1, 500)], default: 1000 }, ..Default::default()
+        };
+        assert_eq!([table.prop_points(Some((10000, 1))), table.prop_points(Some((-1, 1))), table.prop_points(Some((-1, 0))),
+            table.prop_points(Some((-1, 7))), table.prop_points(None)], [10000, 500, 0, 1000, 1000]);
+        let s = b.score(None, &linear());
+        assert_eq!(s.hits, b.hit_points);
+        assert_eq!(s.total - s.hits, s.damage + s.body + s.rotation + s.start_speed + s.air + s.time + s.push_off);
+    }
+
     #[test]
     fn a_bail_record_counts_time_push_offs_and_distinct_entities() {
         let mut b = BailRecord::default();
@@ -474,20 +667,38 @@ mod tests {
             // Air 4..8 rises to 2 m at tick 5 and falls to 0.5 m; air 19 at 1 m.
             let height = match i { 4 => 1.0, 5 => 2.0, 6 => 1.0, 7 => 0.5, 19 => 1.0, _ => 0.0 };
             let t = tick(dt, i >= 12, if i < 5 || i >= 18 { 0.5 } else { 0.0 }, (4..8).contains(&i) || i >= 19, height);
-            b.tick(&t, [i % 3, 100 + i], []);
+            b.tick(&t, [(i % 3, 0), (100 + i, 0)], []);
         }
-        b.tick(&tick(dt, true, 0.0, false, 0.0), [], [7, 7]);
+        b.tick(&tick(dt, true, 0.0, false, 0.0), [], [(7, 0), (7, 0)]);
         let rows = &b.rows()[7..11];
         assert!((rows[0].1 - 12.0 * dt).abs() < 1e-6);
         assert_eq!(rows[1], (row::PUSH_OFFS, 7.0));
         assert_eq!(rows[2], (row::PEDS_HIT, BailRecord::ENTITY_CAP as f32));
         assert_eq!(rows[3], (row::VEHICLES_HIT, 1.0));
         assert!(b.rows()[..7].iter().all(|r| r.1 == 0.0));
+        // Props: distinct, max 8, each counts with or without points; outside the judo pose none adds a kick.
+        b.hit_objects((0..12u32).map(|i| (i % 10, i % 2)));
+        b.hit_objects([(3, 50)]);
+        assert_eq!(b.objects.len(), BailRecord::ENTITY_CAP);
+        assert_eq!(b.rows()[11], (row::OBJECTS_HIT, BailRecord::ENTITY_CAP as f32));
+        assert_eq!(b.summary().objects, BailRecord::ENTITY_CAP as u32);
+        assert_eq!(b.judo_kicks, 0);
         // Two airs: 4 ticks, then 1 tick closed by the last call.
-        assert!((b.rows()[12].1 - 5.0 * dt).abs() < 1e-6);
-        assert!((b.rows()[11].1 - 7.0 * dt).abs() < 1e-6);
-        assert!((b.rows()[14].1 - 1.5).abs() < 1e-6, "{:?}", b.rows()[14]);
+        assert!((b.rows()[13].1 - 5.0 * dt).abs() < 1e-6);
+        assert!((b.rows()[12].1 - 7.0 * dt).abs() < 1e-6);
+        assert!((b.rows()[15].1 - 1.5).abs() < 1e-6, "{:?}", b.rows()[15]);
         // Ground ticks: 0..4, 8..19 and the last call = 16 at 3 m/s.
-        assert!((b.rows()[13].1 - 16.0 * dt * 3.0).abs() < 1e-5);
+        assert!((b.rows()[14].1 - 16.0 * dt * 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_sessions_totals_leave_the_money_rows() {
+        let mut game = CareerStats::default();
+        game.record(62, 500.0);
+        game.record(row::DISTANCE, 1.0);
+        let mut session = CareerStats::default();
+        session.record(row::DISTANCE, 40.0);
+        game.take_session(&session);
+        assert_eq!((game.value(row::DISTANCE), game.value(62)), (40.0, 500.0));
     }
 }

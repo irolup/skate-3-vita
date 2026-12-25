@@ -155,6 +155,19 @@ pub struct TickInputs<'a> {
     /// The world is streamed in and the census may spawn (retail census `+168 & 0x40`, the
     /// world-state word `0x830670CC == 5`, the manager byte `+121`).
     pub world_ready: bool,
+    /// Mods' roads that ask for their own cars (ours; [`ModTraffic`]).
+    pub mod_traffic: &'a [ModTraffic],
+}
+
+/// A mod road's own traffic (ours, not retail: retail places cars only where the census allows them; doc 26h
+/// "Routes for mods"): the vehicle pass keeps up to `cars` (times the traffic density) on its segments, of the
+/// census vehicle `categories` (empty: any).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModTraffic {
+    pub name: String,
+    pub segments: Vec<SegmentId>,
+    pub cars: u32,
+    pub categories: Vec<String>,
 }
 
 impl<'a> TickInputs<'a> {
@@ -172,6 +185,7 @@ impl<'a> TickInputs<'a> {
             scripted_skaters: 0,
             ambient_skater_override: None,
             world_ready: true,
+            mod_traffic: &[],
         }
     }
 }
@@ -186,6 +200,9 @@ pub struct LivingWorld {
     pub(crate) skaters: KindState,
     pub(crate) skater_pool: Vec<String>,
     pub(crate) companions: Vec<super::skaters::Companion>,
+    /// Challenge AI skaters (retail kind 3, AI.SpawnAIAtLocation): ids from the skater serials, kept apart from the
+    /// ambient roster so its kill switch and culling leave them alone; the challenge owns their lifetime.
+    pub(crate) scripted: BTreeMap<u32, Live>,
     pub(crate) peds: KindState,
     pub(crate) vehicles: KindState,
 }
@@ -210,6 +227,7 @@ impl LivingWorld {
             skaters: KindState::new(Kind::Skater, seed),
             skater_pool: Vec::new(),
             companions: Vec::new(),
+            scripted: BTreeMap::new(),
             peds: KindState::new(Kind::Pedestrian, seed),
             vehicles: KindState::new(Kind::Vehicle, seed),
         }
@@ -329,8 +347,39 @@ impl LivingWorld {
 
     /// A new world (map change): empty rosters, initial populate armed again. Serials keep
     /// counting so an id never repeats within a session.
+    /// Spawn a challenge AI skater on `line` (its start) as competitor `slot`: a spawn decision like an ambient
+    /// one, so the game builds the rider the same way. Counted by `scripted_count` (the ambient skaters stop while
+    /// one rides, `TickInputs::scripted_skaters`).
+    /// `profile`: the actor's own ai_skater_profiles record (its ai_characters row); None uses the look's.
+    pub fn spawn_scripted(&mut self, line: [u8; 16], character: &str, profile: Option<&str>, slot: u8, position: Vec3, heading: f32) -> Decision {
+        let choice = SpawnChoice::Skater { line, character: character.to_owned(), slot, profile: profile.map(str::to_owned) };
+        let record = self.skaters.spawn(self.seed, self.tick, position, heading, false, choice);
+        if let Some(live) = self.skaters.live.remove(&record.id.serial) {
+            self.scripted.insert(record.id.serial, live);
+        }
+        Decision::Spawn(record)
+    }
+
+    /// Remove a challenge AI skater (AI.UnspawnAI).
+    pub fn despawn_scripted(&mut self, id: LivingWorldId) -> Option<Decision> {
+        let live = self.scripted.remove(&id.serial).filter(|l| l.id == id)?;
+        Some(Decision::Despawn(DespawnRecord { id: live.id, tick: self.tick, reason: DespawnReason::External }))
+    }
+
+    /// Whether `id` is a challenge AI skater.
+    pub fn is_scripted(&self, id: LivingWorldId) -> bool {
+        self.scripted.get(&id.serial).is_some_and(|l| l.id == id)
+    }
+
+    /// Challenge AI skaters alive.
+    pub fn scripted_count(&self) -> u32 {
+        self.scripted.len() as u32
+    }
+
     pub fn reset_world(&mut self) -> Vec<Decision> {
-        let out = self.despawn_all(None, DespawnReason::External);
+        let mut out = self.despawn_all(None, DespawnReason::External);
+        let ids: Vec<LivingWorldId> = self.scripted.values().map(|l| l.id).collect();
+        out.extend(ids.into_iter().filter_map(|id| self.despawn_scripted(id)));
         for k in Kind::ALL {
             self.state_mut(k).initial_pending = true;
         }
@@ -411,7 +460,7 @@ pub(crate) fn census_pass(cfg: &CensusKindConfig, st: &mut KindState, inputs: &T
         return;
     }
     // Guard (engine, not retail; doc 26 "Cars flying off"): a focus with a non-finite position or
-    // speed gives no circle. An infinite centre would put every NPC beyond the cull and empty the
+    // speed gives no circle. An infinite center would put every NPC beyond the cull and empty the
     // whole population in one pass; without a usable circle this pass neither culls nor spawns.
     let circles: Vec<_> = inputs.observers.iter().map(|o| range.around(o)).filter(|(c, centre)| c.cull.is_finite() && c.spawn_outer.is_finite() && centre.iter().all(|v| v.is_finite())).collect();
     if circles.is_empty() {
@@ -555,5 +604,105 @@ fn vehicle_spawns(
         }
         out.push(Decision::Spawn(record));
         left -= 1;
+    }
+    mod_road_spawns(rules, st, inputs, net, catalog, (centre, inner, outer), limit, (tick, seed, initial), density, out);
+}
+
+/// Tries per road and pass to place one of a mod road's cars.
+const MOD_ROAD_ATTEMPTS: u32 = 4;
+
+/// Mods' road traffic ([`ModTraffic`]): a road with fewer cars on its segments than it asks for gets one more per
+/// pass, at a random spot of a random one of its segments that lies inside this pass's spawn ring, with the
+/// factory's lane fit, overlap test and vehicle limit.
+#[allow(clippy::too_many_arguments)]
+fn mod_road_spawns(
+    rules: &placement::PlacementRules,
+    st: &mut KindState,
+    inputs: &TickInputs,
+    net: &RoadNetwork,
+    catalog: &VehicleCatalog,
+    (centre, inner, outer): (Vec3, f32, f32),
+    limit: Option<u32>,
+    (tick, seed, initial): (u64, u64, bool),
+    density: f32,
+    out: &mut Vec<Decision>,
+) {
+    for road in inputs.mod_traffic {
+        let want = (road.cars as f32 * density.max(0.0)).round() as u32;
+        let on = st.live.values().filter(|l| l.lane.is_some_and(|s| road.segments.contains(&s.segment))).count() as u32;
+        if on >= want {
+            continue;
+        }
+        if limit.is_some_and(|p| st.live.len() as u32 >= p) {
+            return;
+        }
+        let segments: Vec<usize> = (0..net.segments.len()).filter(|&i| road.segments.contains(&net.segments[i].id)).collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let categories: Vec<&String> = if road.categories.is_empty() {
+            catalog.categories.iter().filter(|(_, l)| !l.is_empty()).map(|(c, _)| c).collect()
+        } else {
+            road.categories.iter().filter(|c| catalog.categories.get(*c).is_some_and(|l| !l.is_empty())).collect()
+        };
+        if categories.is_empty() {
+            continue;
+        }
+        for _ in 0..MOD_ROAD_ATTEMPTS {
+            let si = segments[st.rng.modulo(segments.len() as u32) as usize];
+            let s = &net.segments[si];
+            let span = s.length - 2.0 * rules.end_margin;
+            if span <= 0.0 {
+                break;
+            }
+            let distance = rules.end_margin + span * st.rng.unit();
+            let cars_on = |lane: u8| -> Vec<LaneCar> {
+                st.live
+                    .values()
+                    .filter_map(|l| l.lane)
+                    .filter(|c| c.segment == s.id && c.lane == lane)
+                    .map(|c| LaneCar { distance: c.distance, length: c.length, speed: c.speed })
+                    .collect()
+            };
+            let lanes: Vec<u8> = (0..s.lanes).filter(|&l| placement::lane_fits(net, si, l, distance, rules, &cars_on(l))).collect();
+            if lanes.is_empty() {
+                continue;
+            }
+            let lane = placement::pick_lane(&lanes, st.rng.next_u32(), rules);
+            let frame = net.lane_frame(si, lane as f32, distance);
+            let (dx, dz) = (frame.position[0] - centre[0], frame.position[2] - centre[2]);
+            let r = (dx * dx + dz * dz).sqrt();
+            if r < inner || r > outer {
+                continue;
+            }
+            let category = categories[st.rng.modulo(categories.len() as u32) as usize].clone();
+            let Some(entity_name) = catalog.categories.get(&category).and_then(|list| census::pick_entity(&mut st.rng, list)).cloned() else { continue };
+            let Some(entity) = catalog.entities.get(&entity_name) else { continue };
+            let radius = 0.5 * entity.length.max(entity.width);
+            let mut obstacles: Vec<(Vec3, f32)> = st.live.values().map(|l| (l.position, l.lane.map_or(0.0, |s| 0.5 * s.length.max(s.width)))).collect();
+            obstacles.extend(inputs.observers.iter().map(|o| (o.position, 0.0)));
+            if placement::overlaps(frame.position, radius, &obstacles, rules) {
+                continue;
+            }
+            let palette_seed = derive(seed, &[0x5041_4C45_5454_45, Kind::Vehicle as u64, st.next_serial as u64]);
+            let id = s.id;
+            let choice = SpawnChoice::Vehicle {
+                record: format!("mod_road:{}", road.name),
+                category,
+                entity: entity_name,
+                model: entity.model.clone(),
+                chassis: (palette_seed % entity.chassis_colours.max(1) as u64) as u32,
+                secondary: ((palette_seed >> 32) % entity.secondary_colours.max(1) as u64) as u32,
+                segment: id.0,
+                lane,
+                distance,
+            };
+            let record = st.spawn(seed, tick, frame.position, frame.yaw(), initial, choice);
+            if let Some(l) = st.live.get_mut(&record.id.serial) {
+                l.lane = Some(LaneState { segment: id, lane, distance, speed: 0.0, length: entity.length, width: entity.width });
+            }
+            out.push(Decision::Spawn(record));
+            break;
+        }
     }
 }

@@ -83,6 +83,9 @@ pub(crate) struct SessionMarker {
     /// The modifier (LB) as last seen: its press opens the marker menu (retail's cellphone
     /// activate sound, `ui_audio::SessionMarkerAction::Opened`).
     modifier: bool,
+    /// A presentation's DisableSetSessionMarker / DisableUseSessionMarker (the TeleportManager's lists +0x48 set /
+    /// +0x98 use, 82D55710..82D558B8): placing / returning is refused while set.
+    pub blocks: (bool, bool),
 }
 
 impl SessionMarker {
@@ -98,6 +101,7 @@ impl SessionMarker {
             ui_time: 0.,
             last_batch: 0,
             modifier: false,
+            blocks: (false, false),
         })
     }
 
@@ -109,6 +113,12 @@ impl SessionMarker {
         self.view.progress = 0.;
         self.blocked_until_release = true;
         self.ui_time = 0.;
+    }
+
+    /// Places the marker at `transform` without the player asking (a contest round's start: the owner's request, 23 Nov;
+    /// NOT RETAIL: retail's contest graph places none), so a bail or a return goes back to the round's start.
+    pub fn place_at(&mut self, transform: AnimationPartTransform, on_board: bool, foot_forward: bool) {
+        self.marker = Some(Marker { transform, on_board, foot_forward });
     }
 
     /// One fixed tick of `period` seconds. Returns the native audio ids to play.
@@ -168,8 +178,9 @@ impl SessionMarker {
         self.view.can_place = modifier
             && state_allowed
             && p.surface_default_mode != 8
-            && self.validation.check(physics.world(), transform[3]);
-        self.view.can_return = self.marker.is_some() && !matches!(state, 104 | 502);
+            && self.validation.check(physics.world(), physics.prop_world(), transform[3])
+            && !self.blocks.0;
+        self.view.can_return = self.marker.is_some() && !matches!(state, 104 | 502) && !self.blocks.1;
         self.view.visible = modifier;
         // A retained Pad publication must not turn one .pressed into repeated sets.
         if set && self.last_batch != input.consumed_batches {

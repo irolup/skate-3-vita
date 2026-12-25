@@ -28,6 +28,8 @@
 mod body;
 #[cfg(all(target_arch = "arm", target_feature = "neon", feature = "no-fma"))]
 mod neon;
+/// skate_vita: the mixer's channel loops in NEON lanes.
+pub mod mix;
 pub mod madd;
 #[cfg(test)]
 mod tests;

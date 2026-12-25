@@ -13,6 +13,7 @@ pub(crate) struct SourceIdentity {
     pub section_index: u64,
     pub section_offset: u64,
 }
+#[derive(Clone)]
 struct Asset {
     #[cfg(test)]
     source: SourceIdentity,
@@ -27,10 +28,11 @@ impl StaticProvider {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct StaticProvider {
     primitives: Vec<Primitive>,
     metadata: Vec<spline::PrimitiveMetadata>,
-    #[cfg(test)]
+    /// Per rail: [spline id, type signature] (the challenge objectives' IsGrindingGUID compares against them).
     rail_guids: Vec<[u64; 2]>,
     assets: Vec<Asset>,
     #[cfg(test)]
@@ -89,10 +91,10 @@ impl StaticProvider {
     /// Missing provenance is an explicit conversion prerequisite, not a ray miss.
     pub fn new(map: Option<&SkateMap>) -> Result<Self, String> {
         let Some(map) = map else {
-            return Ok(Self { primitives: vec![], metadata: vec![], #[cfg(test)] rail_guids: vec![], assets: vec![], #[cfg(test)] source_for_primitive: vec![], #[cfg(test)] source_rail_indices: vec![], piece_assets: vec![], cells: Default::default() });
+            return Ok(Self { primitives: vec![], metadata: vec![], rail_guids: vec![], assets: vec![], #[cfg(test)] source_for_primitive: vec![], #[cfg(test)] source_rail_indices: vec![], piece_assets: vec![], cells: Default::default() });
         };
         if map.rails.is_empty() {
-            return Ok(Self { primitives: vec![], metadata: vec![], #[cfg(test)] rail_guids: vec![], assets: vec![], #[cfg(test)] source_for_primitive: vec![], #[cfg(test)] source_rail_indices: vec![], piece_assets: vec![], cells: Default::default() });
+            return Ok(Self { primitives: vec![], metadata: vec![], rail_guids: vec![], assets: vec![], #[cfg(test)] source_for_primitive: vec![], #[cfg(test)] source_rail_indices: vec![], piece_assets: vec![], cells: Default::default() });
         }
         if map.rails.iter().all(|rail| rail.native.is_none()) { return Self::authored(&map.rails); }
         let mut metadata = map.extensions.iter().filter(|e| e.tag == *b"WMET");
@@ -114,7 +116,6 @@ impl StaticProvider {
         let mut source_for_primitive = Vec::with_capacity(primitives.len());
         #[cfg(test)]
         let mut source_rail_indices = Vec::with_capacity(primitives.len());
-        #[cfg(test)]
         let mut rail_guids = Vec::with_capacity(map.rails.len());
         let mut ordinal = 0;
         for (rail, (record, package_rail)) in records.iter().zip(&map.rails).enumerate() {
@@ -132,7 +133,6 @@ impl StaticProvider {
             let count = (last-first)/144+1;
             let spline_id = ((word(header) as u64)<<32)|word(header+4) as u64;
             let type_signature = ((word(header+8) as u64)<<32)|word(header+12) as u64;
-            #[cfg(test)]
             rail_guids.push([spline_id, type_signature]);
             if parse_id(record, "spline_id")? != spline_id || number(record, "segment_count")? != count as u64
                 || parse_id(record, "type_signature")? != type_signature
@@ -165,14 +165,13 @@ impl StaticProvider {
             let tree = Octree::new(bounds, indices.iter().map(|&i| spatial_bounds[i]).collect())?;
             Ok(Asset { #[cfg(test)] source: _source, bounds, indices, tree })
         }).collect::<Result<_, String>>()?;
-        Ok(Self { primitives, metadata, #[cfg(test)] rail_guids, assets, #[cfg(test)] source_for_primitive, #[cfg(test)] source_rail_indices, piece_assets: Vec::new(), cells: Default::default() })
+        Ok(Self { primitives, metadata, rail_guids, assets, #[cfg(test)] source_for_primitive, #[cfg(test)] source_rail_indices, piece_assets: Vec::new(), cells: Default::default() })
     }
 
     /// Explicit host-authored polylines have no retail source section identity.
     pub fn authored(rails: &[skate_data::skate_map::Rail]) -> Result<Self, String> {
         let bytes = spline::build_rails(rails)?;
         let (primitives, metadata) = spline::decoded_from_blob(&bytes)?;
-        #[cfg(test)]
         let rail_guids = (0..rails.len()).map(|i| {
             let at = 16 + i * 32;
             [u64::from_be_bytes(bytes[at..at+8].try_into().unwrap()),
@@ -193,7 +192,7 @@ impl StaticProvider {
         } else { vec![] };
         #[cfg(test)]
         let source_rail_indices = primitives.iter().map(|p| p.owner - 1).collect();
-        Ok(Self { #[cfg(test)] source_for_primitive: vec![0; primitives.len()], primitives, metadata, #[cfg(test)] rail_guids, assets, #[cfg(test)] source_rail_indices, piece_assets: Vec::new(), cells: Default::default() })
+        Ok(Self { #[cfg(test)] source_for_primitive: vec![0; primitives.len()], primitives, metadata, rail_guids, assets, #[cfg(test)] source_rail_indices, piece_assets: Vec::new(), cells: Default::default() })
     }
 
     /// The placed skate.Park pieces' rails (crate::park_layout::pose_rails), one asset per piece after the map's
@@ -255,7 +254,6 @@ impl StaticProvider {
     }
 
     /// Resolve contact's map-local header handle without confusing it with GUID.
-    #[cfg(test)]
     pub fn spline_guids(&self, owner: u64) -> Option<[u64; 2]> {
         let rail = usize::try_from(owner.checked_sub(1)?).ok()?;
         self.rail_guids.get(rail).copied()
@@ -318,7 +316,7 @@ impl RailHit {
 /// Named rules of the shared rail query; retail values by default, mod-tunable.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RailRules {
-    /// 82C4C4E0 skips a prop whose origin is this far from the query box centre (0x822F8F68 = 225, squared).
+    /// 82C4C4E0 skips a prop whose origin is this far from the query box center (0x822F8F68 = 225, squared).
     pub prop_radius: f32,
     /// Records per query, static and providers together (82C1EAD8).
     pub cap: usize,
@@ -368,6 +366,31 @@ impl<'a> RailView<'a> {
 
     pub(crate) fn statics(rails: &'a StaticProvider) -> Self {
         Self { rails, props: None, cars: None, skip: None, rules: RailRules::default() }
+    }
+
+    /// skate_vita: the query's chords (start, end) after the map's own rails, which the off-board searches read from
+    /// their world's static edges: a layout's pieces, then the props', the placed pieces' and the cars' (`82C1EAD8`
+    /// answers every search with all of them). At most `room` records.
+    pub(crate) fn beyond_map(&self, min: [f32; 3], max: [f32; 3], room: usize) -> Vec<([f32; 3], [f32; 3])> {
+        if room == 0 || !admitted(min, max).unwrap_or(false) {
+            return Vec::new();
+        }
+        let query = Bounds { min, max };
+        let rules = RailRules { cap: room, ..self.rules };
+        let mut hits: Vec<RailHit> = Vec::new();
+        for &(_, asset) in &self.rails.piece_assets {
+            let asset = &self.rails.assets[asset];
+            if hits.len() < room && asset.bounds.overlaps(query) {
+                hits.extend(asset.tree.query(query, room - hits.len()).into_iter().map(|local| asset.indices[local]).map(|i| RailHit { primitive: self.rails.primitives[i], metadata: self.rails.metadata[i] }));
+            }
+        }
+        for (source, on, skip) in [(self.props, rules.props, self.skip), (self.cars, rules.cars, None)] {
+            if let Some(source) = source.filter(|_| on && hits.len() < room) {
+                source.append_rails(min, max, skip, &rules, &mut hits);
+            }
+        }
+        let v = |p: [f32; 4]| [p[0], p[1], p[2]];
+        hits.iter().take(room).map(|h| (v(h.primitive.start), v(h.primitive.end))).collect()
     }
 
     pub(crate) fn query(&self, min: [f32; 3], max: [f32; 3]) -> Result<Vec<RailHit>, String> {

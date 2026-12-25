@@ -80,11 +80,11 @@ pub mod tags {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
-    pub const NAMES: [&str; 7] = ["main", "sim", "window", "tile", "audio", "load", "other"];
+    pub const NAMES: [&str; 9] = ["main", "sim", "window", "tile", "audio", "load", "other", "raudio", "screens"];
     const OTHER: u8 = 6;
     pub const HEADER: usize = 16;
-    pub static LARGE: [AtomicIsize; 7] = [const { AtomicIsize::new(0) }; 7];
-    pub static SMALL: [AtomicIsize; 7] = [const { AtomicIsize::new(0) }; 7];
+    pub static LARGE: [AtomicIsize; 9] = [const { AtomicIsize::new(0) }; 9];
+    pub static SMALL: [AtomicIsize; 9] = [const { AtomicIsize::new(0) }; 9];
 
     // Set by the thread itself (`tag_thread`): asking std for the thread's name from inside the
     // allocator is not safe (a thread that is ending has no name any more, and std panics).
@@ -105,7 +105,7 @@ pub mod tags {
     }
 
     /// `name=MB` per tag of one table.
-    pub fn line(table: &[AtomicIsize; 7]) -> String {
+    pub fn line(table: &[AtomicIsize; 9]) -> String {
         NAMES.iter().zip(table).map(|(n, b)| format!("{n}={:.1}", b.load(Ordering::Relaxed) as f64 / 1e6)).collect::<Vec<_>>().join(" ")
     }
 }
@@ -328,6 +328,65 @@ pub fn in_window_area<T>(reserve: impl FnOnce() -> T) -> T {
     result
 }
 
+/// What is let go when the heap runs out: a full heap ended the game (35,772 bytes refused after six minutes of challenges
+/// in University, 311 MB held). The first request the heap refuses gets this back and is tried again, and [`take_low`]
+/// tells the simulation thread, which makes its caches small at once (`memory_budget`).
+static RESERVE: AtomicUsize = AtomicUsize::new(0);
+const RESERVE_BYTES: usize = 4 << 20;
+/// A larger request does not spend the reserve: those can do without (the pause menu's capture), or are a world's, for
+/// which it is let go beforehand.
+const RESERVE_BLOCK: usize = 1 << 20;
+static LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn reserve_layout() -> Layout {
+    // SAFETY: a non-zero size and a power of two.
+    unsafe { Layout::from_size_align_unchecked(RESERVE_BYTES, 8) }
+}
+
+/// Takes the reserve when there is none and the heap has it to give. Once a second while a world runs.
+pub fn keep_reserve() {
+    if RESERVE.load(Ordering::Relaxed) == 0 {
+        // SAFETY: a valid non-zero layout; freed in `release_reserve` with the same one.
+        let p = unsafe { System.alloc(reserve_layout()) };
+        if !p.is_null() && RESERVE.compare_exchange(0, p as usize, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            // SAFETY: just allocated, given to nobody.
+            unsafe { System.dealloc(p, reserve_layout()) };
+        }
+    }
+}
+
+/// Gives the reserve back to the heap: before a world loads, or when a request failed. False: there was none.
+pub fn release_reserve() -> bool {
+    let p = RESERVE.swap(0, Ordering::AcqRel);
+    if p != 0 {
+        // SAFETY: from `keep_reserve`, and the swap makes this the only one to free it.
+        unsafe { System.dealloc(p as *mut u8, reserve_layout()) };
+    }
+    p != 0
+}
+
+/// The heap refused a block since the last call.
+pub fn take_low() -> bool {
+    LOW.swap(false, Ordering::Relaxed)
+}
+
+/// After a refused request of `size` bytes: true when trying again makes sense.
+#[cold]
+fn make_room(size: usize) -> bool {
+    if size > RESERVE_BLOCK {
+        return false;
+    }
+    LOW.store(true, Ordering::Relaxed);
+    release_reserve()
+}
+
+/// `System`'s block, with the reserve's help.
+#[inline]
+unsafe fn system_alloc(layout: Layout) -> *mut u8 {
+    let p = unsafe { System.alloc(layout) };
+    if p.is_null() && make_room(layout.size()) { unsafe { System.alloc(layout) } } else { p }
+}
+
 /// Bytes of live blocks in the game's area and in the window area.
 pub fn game_area_used() -> usize {
     GAME_AREA.used()
@@ -360,7 +419,7 @@ unsafe fn raw_alloc(layout: Layout) -> *mut u8 {
             return p;
         }
     }
-    unsafe { System.alloc(layout) }
+    unsafe { system_alloc(layout) }
 }
 
 #[inline]
@@ -383,7 +442,9 @@ unsafe fn raw_realloc(p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
     let grows_in_district = grows && new_size >= DISTRICT_GROWTH_BLOCK && WORLD_THREAD.try_with(Cell::get).unwrap_or(false);
     let grows_in_park = grows_in_park || grows_in_district;
     if !GAME_AREA.contains(p) && !WINDOW_AREA.contains(p) && !C_AREA.contains(p) && new_size > LARGE && new_size < WINDOW_AREA_BLOCK && !grows_in_park {
-        return unsafe { System.realloc(p, layout, new_size) };
+        let q = unsafe { System.realloc(p, layout, new_size) };
+        // Refused, the old block stands.
+        return if q.is_null() && make_room(new_size) { unsafe { System.realloc(p, layout, new_size) } } else { q };
     }
     let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
     let mut q = if grows_in_park { WINDOW_AREA.alloc(new_layout) } else { ptr::null_mut() };
@@ -429,7 +490,7 @@ pub fn heap_map(label: &str) {
     struct Row {
         /// Bytes per owner in blocks of 4 KiB and more, then in smaller blocks, with their count; small free gaps;
         /// the largest block and its owner; the free stretch after it all.
-        large: [usize; 7],
+        large: [usize; 9],
         small: usize,
         small_blocks: u32,
         gaps: usize,
@@ -965,14 +1026,14 @@ mod slab {
         /// Chunks by the blocks they hold: up to 4, 32, 256, more.
         pub by_live: [usize; 4],
         /// Live blocks per kind of thread that last took from their page.
-        pub by_tag: [usize; 7],
+        pub by_tag: [usize; 9],
         /// Live blocks per class.
         pub by_class: [u32; CLASSES],
     }
 
     #[cfg(feature = "mem-log")]
     pub fn census() -> Census {
-        let mut c = Census { chunks: 0, pages: 0, live: 0, bytes: 0, by_live: [0; 4], by_tag: [0; 7], by_class: [0; CLASSES] };
+        let mut c = Census { chunks: 0, pages: 0, live: 0, bytes: 0, by_live: [0; 4], by_tag: [0; 9], by_class: [0; CLASSES] };
         lock();
         // SAFETY: under the lock.
         let s = unsafe { &*STATE.0.get() };
@@ -1303,7 +1364,7 @@ unsafe fn small_new(slot: usize) -> *mut u8 {
             return p;
         }
     }
-    unsafe { System.alloc(slot_layout(slot)) }
+    unsafe { system_alloc(slot_layout(slot)) }
 }
 
 #[inline]
@@ -1527,6 +1588,20 @@ mod tests {
         assert!(more.iter().all(|p| !p.is_null()));
         assert!(slab::bytes_used() <= before + 21 * (64 << 10));
         unsafe { more.iter().for_each(|p| slab::free(*p)) };
+    }
+
+    #[test]
+    fn a_refused_block_gets_the_reserve_and_raises_the_flag_once() {
+        release_reserve();
+        take_low();
+        assert!(!make_room(100), "nothing to give back");
+        assert!(take_low() && !take_low());
+        keep_reserve();
+        keep_reserve();
+        assert!(!make_room(RESERVE_BLOCK + 1), "a large request leaves the reserve");
+        assert!(!take_low());
+        assert!(make_room(100) && !make_room(100));
+        assert!(take_low());
     }
 
     #[test]

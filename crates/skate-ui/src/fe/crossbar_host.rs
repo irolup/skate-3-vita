@@ -219,6 +219,10 @@ pub struct FrontEnd<'a> {
     pub cac: crate::fe::cac_host::CacHost,
     /// The team screen, FE 67 (team_host), under the customisation when it opens it.
     pub team: crate::fe::team_host::TeamHost,
+    /// The new career's welcome screens, FE 9 / FE 10 (welcome_host).
+    pub welcome: crate::fe::welcome_host::WelcomeHost,
+    /// The photo challenges' shot picker FE 2 and MagazinePromo FE 69 (photo_host).
+    pub photo: crate::fe::photo_host::PhotoHost,
     /// The action overlay's teleporter title (`SignUpPoster.GetTeleportTitle`, 825C1020).
     pub signup_title: Option<String>,
     /// The image slots (`Game.ImageRenderer_*`, one global manager across screens).
@@ -230,10 +234,17 @@ pub struct FrontEnd<'a> {
     pub tos: crate::fe::extras_host::TosHost,
     /// The Skate Profile screen FE 61 (offline_profile_host).
     pub offline_profile: crate::fe::offline_profile_host::OfflineProfileHost,
+    /// Phase 5 C6: the reward summary and milestone cards (FERewardSummary), the end dialog's natives while it shows
+    /// (`None`: not open) and the sign-up poster while it shows (FE 0x1B page 0).
+    pub reward_summary: crate::fe::reward_summary_host::RewardSummaryHost,
+    pub end_dialog: Option<crate::fe::end_dialog_host::EndDialogHost>,
+    pub poster: Option<crate::fe::poster_host::PosterHost>,
     /// FE 62 SpawnSkater's `SkaterSpawner` object (spawn_skater_host).
     pub spawn_skater: crate::fe::spawn_skater_host::SpawnSkaterHost,
     /// FE 34 FreeSkateOption's object (free_skate_options_host).
     pub free_skate: crate::fe::free_skate_options_host::FreeSkateOptionsHost,
+    /// FE 26 Music Player's `MusicPlayer` object (music_player_host).
+    pub music_player: crate::fe::music_player_host::MusicPlayerHost,
     /// FE 52 loading screen's `TipsLoader` object (tips_loader_host).
     pub tips_loader: crate::fe::tips_loader_host::TipsLoaderHost,
 }
@@ -265,14 +276,20 @@ impl<'a> FrontEnd<'a> {
             park_setup: Default::default(),
             cac: Default::default(),
             team: Default::default(),
+            welcome: Default::default(),
+            photo: Default::default(),
             signup_title: None,
             image_slots: Default::default(),
             popup: Default::default(),
             extras: Default::default(),
             tos: Default::default(),
             offline_profile: Default::default(),
+            reward_summary: Default::default(),
+            end_dialog: None,
+            poster: None,
             spawn_skater: Default::default(),
             free_skate: Default::default(),
+            music_player: Default::default(),
             tips_loader: Default::default(),
         }
     }
@@ -280,7 +297,7 @@ impl<'a> FrontEnd<'a> {
 
 impl crate::fe::apt_stage::StageNatives for FrontEnd<'_> {
     fn objects(&self) -> Vec<String> {
-        ["Game", "CoreMenu", "Audio", "FELanguage", "FETrickTutorial", "FEChallengeMap", "FEReplayMenu", "HUDComponents", "Popup", "Progression", "Stats", "SignUpPoster", "tos", "SkaterSpawner", "FreeSkateOption", "TipsLoader", "SkatePark", "CommonBrowser", "TeamManagement"]
+        ["Game", "CoreMenu", "Audio", "FELanguage", "FETrickTutorial", "FEChallengeMap", "FEReplayMenu", "HUDComponents", "Popup", "Progression", "Stats", "SignUpPoster", "tos", "SkaterSpawner", "FreeSkateOption", "TipsLoader", "SkatePark", "CommonBrowser", "TeamManagement", "ImportSkaters", "MagazinePromo", "FERewardSummary", "Mission", "MusicPlayer", "CIC"]
             .map(String::from)
             .to_vec()
     }
@@ -308,7 +325,26 @@ impl crate::fe::apt_stage::StageNatives for FrontEnd<'_> {
         if let Some(value) = self.team.call(vm, object, method, &args) {
             return value;
         }
-        if let Some(value) = self.challenge_map.call(vm, self.registry, self.context, self.language, object, method, &args)? {
+        if let Some(value) = self.welcome.call(vm, object, method, &args) {
+            return value;
+        }
+        if let Some(value) = self.photo.call(object, method) {
+            return Ok(value);
+        }
+        if let Some(value) = self.reward_summary.call(vm, object, method, &args)? {
+            return Ok(value);
+        }
+        if let Some(host) = self.poster.as_mut() {
+            if let Some(value) = host.call(vm, self.language, &self.numbers, object, method, &args)? {
+                return Ok(value);
+            }
+        }
+        if let Some(host) = self.end_dialog.as_ref() {
+            if let Some(value) = host.call(vm, self.language, object, method, &args)? {
+                return Ok(value);
+            }
+        }
+        if let Some(value) = self.challenge_map.call(vm, self.registry, self.context, self.language, &self.numbers, object, method, &args)? {
             return Ok(value);
         }
         if let Some(value) = self.trick_guide.call(vm, object, method, &args)? {
@@ -333,6 +369,9 @@ impl crate::fe::apt_stage::StageNatives for FrontEnd<'_> {
             if let Some(value) = self.tos.call(vm, method, &args)? {
                 return Ok(value);
             }
+        }
+        if let Some(value) = self.music_player.call(vm, object, method, &args)? {
+            return Ok(value);
         }
         if let Some(value) = self.free_skate.call(object, method) {
             return Ok(value);
@@ -433,7 +472,7 @@ mod tests {
             help: format!("ID_{id}_HELP"),
             sub_option_kind: kind,
         };
-        MenuRegistry::new(MenuData { map_nodes: Vec::new(), map_pictures: Default::default(), map_markers: Default::default(), map_debug: Default::default(),
+        MenuRegistry::new(MenuData { map_nodes: Vec::new(), map_pictures: Default::default(), map_markers: Default::default(), map_debug: Default::default(), map_locks: Default::default(),
             categories: vec![
                 Category { id: "SinglePlayer".into(), label: "ID_CROSSBAR_SINGLE_PLAYER".into(), icon: Icon::Retail("singleplayer".into()) },
                 Category { id: "Options".into(), label: "ID_CROSSBAR_OPTIONS".into(), icon: Icon::Retail("options".into()) },
